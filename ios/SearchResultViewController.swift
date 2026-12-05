@@ -1,4 +1,4 @@
-// Copyright 2022 David Sansome
+// Copyright David Sansome
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -37,15 +37,17 @@ private func subjectMatchesQuery(subject: TKMSubject, query: String, kanaQuery: 
 }
 
 private func subjectMatchesQueryExactly(subject: TKMSubject, query: String,
-                                        kanaQuery: String) -> Bool {
+                                        kanaQuery: String?) -> Bool {
   for meaning in subject.meanings {
     if meaning.meaning.lowercased() == query {
       return true
     }
   }
-  for reading in subject.readings {
-    if reading.reading == kanaQuery {
-      return true
+  if let kanaQuery = kanaQuery {
+    for reading in subject.readings {
+      if reading.reading == kanaQuery {
+        return true
+      }
     }
   }
   return false
@@ -53,14 +55,16 @@ private func subjectMatchesQueryExactly(subject: TKMSubject, query: String,
 
 private let kMaxResults = 50
 
-class SearchResultViewController: UITableViewController, UISearchResultsUpdating,
+class SearchResultViewController: UITableViewController, UISearchBarDelegate,
   SubjectDelegate {
   private var services: TKMServices!
   private weak var delegate: SearchResultViewControllerDelegate?
 
+  private let searchBar = UISearchBar()
   private var allSubjects: [TKMSubject]?
   private var model: TableModel!
   private var queue: DispatchQueue?
+  private lazy var cards = TableCards(tableView: tableView)
 
   func setup(services: TKMServices, delegate: SearchResultViewControllerDelegate) {
     self.services = services
@@ -72,9 +76,56 @@ class SearchResultViewController: UITableViewController, UISearchResultsUpdating
                           autoreleaseFrequency: .inherit,
                           target: DispatchQueue.global(qos: .userInitiated))
 
+    // Configure the search bar and place it in the navigation bar's title area, with a Cancel
+    // button next to it. We host a plain search bar here (rather than using a UISearchController)
+    // so
+    // it doesn't run a presentation animation that would slide it out of the navigation bar, and so
+    // we get a working cancel button on iPad.
+    searchBar.delegate = self
+    searchBar.barTintColor = TKMStyle.Color.background
+    searchBar.autocapitalizationType = .none
+
+    let originalSearchBarTintColor = searchBar.tintColor
+    searchBar.tintColor = TKMStyle.Color.accent
+
+    if #available(iOS 13, *) {
+      let searchTextField = searchBar.searchTextField
+      searchTextField.backgroundColor = TKMStyle.Color.cellBackground
+      searchTextField.tintColor = originalSearchBarTintColor
+    } else {
+      for view in searchBar.subviews[0].subviews {
+        if view.isKind(of: UITextField.self) {
+          // Make the input field cursor dark blue.
+          view.tintColor = originalSearchBarTintColor
+        }
+      }
+    }
+
+    navigationItem.titleView = searchBar
+    navigationItem.rightBarButtonItem = UIBarButtonItem(barButtonSystemItem: .cancel, target: self,
+                                                        action: #selector(cancelTapped))
+
+    // Add a little extra space at the top so the first result doesn't overlap the search bar that's
+    // hosted in the navigation bar. The content still scrolls underneath the bar.
+    tableView.contentInset.top = 64
+
     queue!.async {
       self.ensureAllSubjectsLoaded()
     }
+  }
+
+  override func viewDidLayoutSubviews() {
+    super.viewDidLayoutSubviews()
+    cards.layout()
+  }
+
+  override func viewDidAppear(_ animated: Bool) {
+    super.viewDidAppear(animated)
+    searchBar.becomeFirstResponder()
+  }
+
+  @objc private func cancelTapped() {
+    dismiss(animated: true)
   }
 
   override func didReceiveMemoryWarning() {
@@ -103,34 +154,39 @@ class SearchResultViewController: UITableViewController, UISearchResultsUpdating
     }
   }
 
-  // MARK: - UISearchResultsUpdating
+  // MARK: - UISearchBarDelegate
 
-  func updateSearchResults(for searchController: UISearchController) {
+  func searchBar(_ searchBar: UISearchBar, textDidChange searchText: String) {
     guard let queue = queue else {
       return
     }
 
-    let query = searchController.searchBar.text!.lowercased()
+    let query = searchText.lowercased()
+      .trimmingCharacters(in: .whitespacesAndNewlines)
+    if query.isEmpty {
+      return
+    }
     queue.async {
       self.ensureAllSubjectsLoaded()
 
-      let kanaQuery = TKMConvertKanaText(query)
+      var convertedAllCharacters = true
+      let kanaQuery = TKMConvertKanaText(query, &convertedAllCharacters)
+      let exactKanaQuery: String? = convertedAllCharacters ? kanaQuery : nil
 
       var results = [TKMSubject]()
       for subject in self.allSubjects! {
         if subjectMatchesQuery(subject: subject, query: query, kanaQuery: kanaQuery) {
           results.append(subject)
         }
-        if results.count > kMaxResults {
-          break
-        }
       }
 
-      results.sort { (a, b) -> Bool in
+      // Sort the results before trimming the list to kMaxResults so exact matches are always
+      // included.
+      results.sort { a, b -> Bool in
         let aMatchesExactly = subjectMatchesQueryExactly(subject: a, query: query,
-                                                         kanaQuery: kanaQuery)
+                                                         kanaQuery: exactKanaQuery)
         let bMatchesExactly = subjectMatchesQueryExactly(subject: b, query: query,
-                                                         kanaQuery: kanaQuery)
+                                                         kanaQuery: exactKanaQuery)
         if aMatchesExactly, !bMatchesExactly {
           return true
         }
@@ -146,9 +202,13 @@ class SearchResultViewController: UITableViewController, UISearchResultsUpdating
         return false
       }
 
+      if results.count > kMaxResults {
+        results.removeLast(results.count - kMaxResults)
+      }
+
       DispatchQueue.main.async {
         // If the query text changed since we started, don't update the list.
-        let newQuery = searchController.searchBar.text!.lowercased()
+        let newQuery = searchBar.text!.lowercased()
         if query != newQuery {
           return
         }
@@ -156,8 +216,10 @@ class SearchResultViewController: UITableViewController, UISearchResultsUpdating
         let model = MutableTableModel(tableView: self.tableView)
         model.addSection()
         for subject in results {
-          model.add(SubjectModelItem(subject: subject, delegate: self))
+          let assignment = self.services.localCachingClient.getAssignment(subjectId: subject.id)
+          model.add(SubjectListItem(subject: subject, assignment: assignment, delegate: self))
         }
+        self.cards.prepare(model)
         self.model = model
         self.tableView.reloadData()
       }

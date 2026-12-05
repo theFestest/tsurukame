@@ -1,4 +1,4 @@
-// Copyright 2023 David Sansome
+// Copyright David Sansome
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-import UIKit
+import Foundation
 
 private func jsonFromBundle<T>(_ fileName: String) -> T {
   let path = Bundle.module.path(forResource: fileName, ofType: nil)
@@ -56,7 +56,7 @@ struct SubjectData: Codable {
   var character_images: [CharacterImage]? // Radical.
   var component_subject_ids: [Int64]? // Kanji and Vocabulary.
   var readings: [Reading]? // Kanji and Vocabulary.
-  var visually_similar_subject_ids: [Int]? // Kanji.
+  var visually_similar_subject_ids: [Int64]? // Kanji.
   var context_sentences: [ContextSentence]? // Vocabulary.
   var parts_of_speech: [String]? // Vocabulary.
   var pronunciation_audios: [PronounciationAudio]? // Vocabulary.
@@ -169,6 +169,9 @@ struct SubjectData: Codable {
       }
       if let visuallySimilarKanji = kVisuallySimilarKanji[ret.japanese] {
         ret.kanji.visuallySimilarKanji = visuallySimilarKanji
+      }
+      if let visuallySimilarSubjectIds = visually_similar_subject_ids {
+        ret.kanji.visuallySimilarKanjiIds = visuallySimilarSubjectIds
       }
 
     case "vocabulary", "kana_vocabulary":
@@ -329,6 +332,14 @@ struct SubjectData: Codable {
       return .pronoun
     case "conjunction":
       return .conjunction
+    case "verbal_noun":
+      return .verbalNoun
+    case "independent_noun":
+      return .independentNoun
+    case "kosoado_word", "こそあど_word":
+      return .kosoadoWord
+    case "onomatopoeia", "オノマトペ":
+      return .onomatopoeia
     default:
       NSLog("Unknown part of speech: %@", part)
       return nil

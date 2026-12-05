@@ -1,4 +1,4 @@
-// Copyright 2022 David Sansome
+// Copyright David Sansome
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -15,21 +15,20 @@
 import Foundation
 
 class MainTitleView: UIView {
-  @IBOutlet var container: UIView!
   @IBOutlet var stackView: UIStackView!
   @IBOutlet var usernameLabel: UILabel!
   @IBOutlet var levelLabel: UILabel!
   @IBOutlet var imageContainer: UIView!
   @IBOutlet var imageView: UIImageView!
-  @IBOutlet var imageUsernameSpacer: NSLayoutConstraint!
-  @IBOutlet var centerStackViewConstraint: NSLayoutConstraint!
-  @IBOutlet var topStackViewConstraint: NSLayoutConstraint!
 
-  required init?(coder aDecoder: NSCoder) {
-    super.init(coder: aDecoder)
+  @IBOutlet var topConstraint: NSLayoutConstraint!
+  @IBOutlet var bottomConstraint: NSLayoutConstraint!
+
+  required init?(coder: NSCoder) {
+    super.init(coder: coder)
 
     let nib = UINib(nibName: "MainTitleView", bundle: Bundle(for: type(of: self)))
-    nib.instantiate(withOwner: self, options: nil)
+    let container = nib.instantiate(withOwner: self, options: nil).first as! UIView
 
     addSubview(container)
     addConstraints([
@@ -41,15 +40,19 @@ class MainTitleView: UIView {
   }
 
   override func didMoveToSuperview() {
-    // Add shadows.
-    TKMStyle.addShadowToView(imageContainer, offset: 2.0, opacity: 0.4, radius: 4.0)
-    TKMStyle.addShadowToView(usernameLabel, offset: 1.0, opacity: 0.4, radius: 4.0)
-    TKMStyle.addShadowToView(levelLabel, offset: 1.0, opacity: 0.2, radius: 2.0)
+    // Ink on paper: no text shadows, and a hairline ring around the avatar instead of a drop
+    // shadow.
+    usernameLabel.textColor = TKMStyle.Color.label
+    usernameLabel.font = UIFont.systemFont(ofSize: 22, weight: .heavy)
+    levelLabel.textColor = TKMStyle.Color.grey33
+    levelLabel.font = UIFont.systemFont(ofSize: 14, weight: .regular)
+    imageContainer.layer.borderWidth = 2
+    imageContainer.layer.borderColor = TKMStyle.Color.cellBackground.cgColor
 
     imageView.layer.masksToBounds = true
 
     // Set rounded corners on the user image.
-    let cornerRadius = imageView.bounds.size.height / 2
+    let cornerRadius = imageView.bounds.size.width / 2
     imageContainer.layer.cornerRadius = cornerRadius
     imageView.layer.cornerRadius = cornerRadius
 
@@ -59,11 +62,35 @@ class MainTitleView: UIView {
     if UIDevice.current.userInterfaceIdiom == .pad {
       stackView.axis = .horizontal
       stackView.spacing = 12
-      imageUsernameSpacer.constant = 12
-      topStackViewConstraint.isActive = false
-      centerStackViewConstraint.isActive = true
-      container.setNeedsLayout()
+      stackView.distribution = .fill
+      bottomConstraint.constant = 6
+      setNeedsLayout()
     }
+    updateTopConstraint()
+  }
+
+  override func safeAreaInsetsDidChange() {
+    super.safeAreaInsetsDidChange()
+    updateTopConstraint()
+  }
+
+  private func updateTopConstraint() {
+    // When the navigation bar is placed on a side rail (such as on iPhone Duo) and
+    // safeAreaInsets.top
+    // is small (<= 24pt without a top navigation bar), position the header so it sits 16pt below
+    // the top edge of the screen. On standard devices with a top navigation bar (where
+    // safeAreaInsets.top >= 32 in landscape or >= 64 in portrait), keep the original -48pt offset.
+    if safeAreaInsets.top <= 24 {
+      topConstraint.constant = 16 - safeAreaInsets.top
+    } else {
+      topConstraint.constant = -48
+    }
+  }
+
+  override func traitCollectionDidChange(_ previousTraitCollection: UITraitCollection?) {
+    super.traitCollectionDidChange(previousTraitCollection)
+    imageContainer.layer.borderColor = TKMStyle.Color.cellBackground
+      .resolvedColor(with: traitCollection).cgColor
   }
 
   func update(username: String,
@@ -71,10 +98,11 @@ class MainTitleView: UIView {
               guruKanji: Int,
               imageURL: URL?) {
     if let imageURL = imageURL {
+      NSLog("Loading Gravatar at URL: \(imageURL)")
       imageView.hnk_setImage(from: imageURL)
     }
 
     usernameLabel.text = username
-    levelLabel.text = "Level \(level) \u{00B7} learned \(guruKanji) kanji"
+    levelLabel.text = "Level \(level) \u{00B7} \(guruKanji) kanji learned"
   }
 }

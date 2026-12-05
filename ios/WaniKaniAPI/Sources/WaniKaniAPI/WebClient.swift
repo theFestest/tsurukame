@@ -1,4 +1,4 @@
-// Copyright 2023 David Sansome
+// Copyright David Sansome
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -16,10 +16,10 @@ import Foundation
 import PMKFoundation
 import PromiseKit
 
-@objc
 public enum WaniKaniWebClientError: Int, LocalizedError {
   case csrfTokenNotFound
   case apiTokenNotFound
+  case accountHibernating
   case emailNotFound
   case sessionCookieNotSet
   case badCredentials
@@ -37,27 +37,22 @@ public enum WaniKaniWebClientError: Int, LocalizedError {
       return "Session cookie not set"
     case .badCredentials:
       return "Incorrect email or password"
+    case .accountHibernating:
+      return "Account is in hibernation mode"
     default:
       return "Unknown error"
     }
   }
 }
 
-// TODO: Convert this to a struct when we only call it from Swift.
-@objc
-@objcMembers
-public class LoginResult: NSObject {
-  public var cookie: String!
-  public var apiToken: String!
-
-  init(cookie: String, apiToken: String) {
-    self.cookie = cookie
-    self.apiToken = apiToken
-  }
+public struct LoginResult {
+  public let cookie: String
+  public let apiToken: String
 }
 
-@objc
-public class WaniKaniWebClient: NSObject {
+public class WaniKaniWebClient {
+  public init() {}
+
   // MARK: - Login
 
   /**
@@ -85,7 +80,7 @@ public class WaniKaniWebClient: NSObject {
       var req = URLRequest(url: kLoginUrl)
       req.httpShouldHandleCookies = true
       return request(req, session: session)
-    }.then { (arg) -> DataTaskPromise in
+    }.then { arg -> DataTaskPromise in
       // Extract the CSRF token and session cookie from the response.
 
       let csrfToken = try self.extractCSRFToken(arg.data)
@@ -112,9 +107,6 @@ public class WaniKaniWebClient: NSObject {
          arg.data.range(of: "Invalid login or password".data(using: .utf8)!) != nil {
         throw WaniKaniWebClientError.badCredentials
       }
-      if arg.response.url! != kDashboardUrl {
-        throw WaniKaniWebClientError.unknown
-      }
       return secondCookie!
     }
   }
@@ -123,7 +115,7 @@ public class WaniKaniWebClient: NSObject {
     firstly { () -> DataTaskPromise in
       let req = authorize(kAccessTokenUrl, cookie: cookie)
       return request(req, session: URLSession.shared)
-    }.then { (arg) -> Promise<String> in
+    }.then { arg -> Promise<String> in
       if let apiToken = self.extractApiToken(arg.data) {
         return Promise.value(apiToken)
       }
@@ -137,28 +129,33 @@ public class WaniKaniWebClient: NSObject {
     firstly { () -> DataTaskPromise in
       let req = authorize(kAccessTokenUrl, cookie: cookie)
       return request(req)
-    }.then { (arg) -> DataTaskPromise in
+    }.then { arg -> DataTaskPromise in
       let csrfToken = try self.extractCSRFToken(arg.data)
 
       let queryItems = [
-        URLQueryItem(name: "personal_access_token[description]", value: "Tsurukame"),
-        URLQueryItem(name: "personal_access_token[permissions][assignments][start]", value: "1"),
-        URLQueryItem(name: "personal_access_token[permissions][reviews][create]", value: "1"),
-        URLQueryItem(name: "personal_access_token[permissions][reviews][update]", value: "1"),
-        URLQueryItem(name: "personal_access_token[permissions][study_materials][create]",
-                     value: "1"),
-        URLQueryItem(name: "personal_access_token[permissions][study_materials][update]",
-                     value: "1"),
+        URLQueryItem(name: "description", value: "Tsurukame"),
+        URLQueryItem(name: "permissions[assignments][start]", value: "0"),
+        URLQueryItem(name: "permissions[assignments][start]", value: "1"),
+        URLQueryItem(name: "permissions[reviews][create]", value: "0"),
+        URLQueryItem(name: "permissions[reviews][create]", value: "1"),
+        URLQueryItem(name: "permissions[study_materials][create]", value: "0"),
+        URLQueryItem(name: "permissions[study_materials][create]", value: "1"),
+        URLQueryItem(name: "permissions[study_materials][update]", value: "0"),
+        URLQueryItem(name: "permissions[study_materials][update]", value: "1"),
+        URLQueryItem(name: "permissions[user][update]", value: "0"),
         URLQueryItem(name: "authenticity_token", value: csrfToken),
-        URLQueryItem(name: "utf8", value: "✓"),
+        URLQueryItem(name: "button", value: ""),
       ]
 
       var req = self.authorize(kAccessTokenUrl, cookie: cookie)
       try req.setFormBody(method: "POST", queryItems: queryItems)
       return request(req)
-    }.map { (arg) throws -> String in
+    }.map { arg throws -> String in
       if let apiToken = self.extractApiToken(arg.data) {
         return apiToken
+      }
+      if arg.response.url?.absoluteString.contains("hibernation") ?? false {
+        throw WaniKaniWebClientError.accountHibernating
       }
       throw WaniKaniWebClientError.apiTokenNotFound
     }
@@ -215,11 +212,11 @@ private let kDashboardUrl = URL(string: "https://www.wanikani.com/dashboard")!
 private let kCSRFTokenRE = try! NSRegularExpression(pattern:
   "<meta name=\"csrf-token\" content=\"([^\"]*)", options: [])
 private let kApiTokenRE = try! NSRegularExpression(pattern:
-  "personal-access-token-description\">\\s*" +
+  ">\\s*" +
     "Tsurukame\\s*" +
-    "</td>\\s*" +
-    "<td class=\"personal-access-token-token\">\\s*" +
-    "<code>([a-f0-9-]{36})</code>", options: [])
+    "</.*?" +
+    "<code[^>]*>([a-f0-9-]{36})</code>",
+  options: [.dotMatchesLineSeparators])
 private let kEmailRE = try! NSRegularExpression(pattern:
   "<input[^>]+value=\"([^\"]+)\"[^>]+id=\"user_email\"")
 

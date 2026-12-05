@@ -1,4 +1,4 @@
-// Copyright 2018 David Sansome
+// Copyright David Sansome
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -20,6 +20,7 @@ static const unichar kHiraganaMax = u'\u309f';
 static const unichar kHiraganaMin = u'\u3040';
 
 static NSDictionary<NSString *, NSString *> *kReplacements;
+static NSCharacterSet *kVowels;
 static NSCharacterSet *kConsonants;
 static NSCharacterSet *kN;
 static NSCharacterSet *kCanFollowN;

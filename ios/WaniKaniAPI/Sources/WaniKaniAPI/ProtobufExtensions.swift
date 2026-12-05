@@ -1,4 +1,4 @@
-// Copyright 2023 David Sansome
+// Copyright David Sansome
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -13,7 +13,10 @@
 // limitations under the License.
 
 import Foundation
-import UIKit
+
+#if canImport(UIKit)
+  import UIKit
+#endif
 
 public enum SRSStageCategory: Int, CustomStringConvertible, Comparable, Strideable {
   case apprentice = 0
@@ -50,6 +53,16 @@ public enum SRSStageCategory: Int, CustomStringConvertible, Comparable, Strideab
     switch self {
     case .apprentice: return .apprentice1
     case .guru: return .guru1
+    case .master: return .master
+    case .enlightened: return .enlightened
+    case .burned: return .burned
+    }
+  }
+
+  public var lastSrsStage: SRSStage {
+    switch self {
+    case .apprentice: return .apprentice4
+    case .guru: return .guru2
     case .master: return .master
     case .enlightened: return .enlightened
     case .burned: return .burned
@@ -177,24 +190,6 @@ public extension TKMSubject {
 
   var isAccelerated: Bool { level <= 2 }
 
-  func japaneseText(imageSize: CGFloat) -> NSAttributedString {
-    if !hasRadical || !radical.hasCharacterImageFile_p {
-      return NSAttributedString(string: japanese)
-    }
-
-    let imageAttachment = NSTextAttachment()
-    imageAttachment.image = UIImage(named: "radical-\(id)")
-
-    var size = imageSize
-    if size == 0 {
-      size = imageAttachment.image!.size.width
-    }
-    imageAttachment.bounds = CGRect(x: 0, y: 0, width: size, height: size)
-    return NSAttributedString(attachment: imageAttachment)
-  }
-
-  var japaneseText: NSAttributedString { japaneseText(imageSize: 0) }
-
   var primaryMeaning: String {
     for meaning in meanings {
       if meaning.type == .primary {
@@ -221,7 +216,7 @@ public extension TKMSubject {
     var strings = [String]()
     for meaning in meanings {
       if meaning.type != .blacklist,
-         meaning.type != .auxiliaryWhitelist || !hasRadical || showOldMnemonic {
+         meaning.type != .auxiliaryWhitelist || (hasRadical && showOldMnemonic) {
         strings.append(meaning.meaning)
       }
     }
@@ -292,6 +287,14 @@ extension TKMVocabulary.PartOfSpeech: CustomStringConvertible {
       return "Pronoun"
     case .conjunction:
       return "Conjunction"
+    case .verbalNoun:
+      return "Verbal Noun"
+    case .independentNoun:
+      return "Independent Noun"
+    case .kosoadoWord:
+      return "Kosoado Word"
+    case .onomatopoeia:
+      return "Onomatopoeia"
     default:
       return ""
     }
@@ -369,7 +372,7 @@ public extension TKMAssignment {
   }
 
   func guruDate(subject: TKMSubject) -> Date? {
-    if hasPassedAt, srsStage > .guru1 {
+    if hasPassedAt {
       return passedAtDate
     } else if srsStage >= .guru1 {
       return Date.distantPast

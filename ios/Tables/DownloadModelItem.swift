@@ -1,4 +1,4 @@
-// Copyright 2022 David Sansome
+// Copyright David Sansome
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -19,7 +19,7 @@ protocol DownloadModelDelegate: AnyObject {
   func didTap(downloadItem: DownloadModelItem)
 }
 
-class DownloadModelItem: NSObject, TKMModelItem {
+class DownloadModelItem: TableModelItem {
   enum State {
     case notInstalled
     case downloading
@@ -50,12 +50,14 @@ class DownloadModelItem: NSObject, TKMModelItem {
     self.delegate = delegate
   }
 
-  func cellNibName() -> String! {
-    "DownloadModelItem"
+  var cellFactory: TableModelCellFactory {
+    .fromInterfaceBuilder(nibName: "DownloadModelItem")
   }
 }
 
-class DownloadModelView: TKMModelCell {
+class DownloadModelView: TableModelCell {
+  @TypedModelItem var item: DownloadModelItem
+
   @IBOutlet var previewContainer: UIView!
   @IBOutlet var preview: UILabel!
   @IBOutlet var previewImageView: UIImageView!
@@ -63,10 +65,7 @@ class DownloadModelView: TKMModelCell {
   @IBOutlet var title: UILabel!
   @IBOutlet var icon: UIImageView!
 
-  override func update(with item: TKMModelItem!) {
-    super.update(with: item)
-    let item = item as! DownloadModelItem
-
+  override func update() {
     if item.transparentBackground {
       backgroundColor = .clear
     } else {
@@ -78,19 +77,19 @@ class DownloadModelView: TKMModelCell {
     switch item.state {
     case .notInstalled:
       subtitle.text = "not installed - \(friendlySize(bytes: item.totalSizeBytes))"
-      icon.image = UIImage(named: "baseline_cloud_download_black_24pt")
+      icon.image = Asset.baselineCloudDownloadBlack24pt.image
       icon.tintColor = TKMStyle.defaultTintColor
     case .downloading, .installing:
       updateProgress()
-      icon.image = UIImage(named: "baseline_cancel_black_24pt")
+      icon.image = Asset.baselineCancelBlack24pt.image
       icon.tintColor = TKMStyle.Color.grey66
     case .installedSelected:
       subtitle.text = nil
-      icon.image = UIImage(named: "tick")
+      icon.image = Asset.tick.image
       icon.tintColor = TKMStyle.defaultTintColor
     case .installedNotSelected:
       subtitle.text = nil
-      icon.image = UIImage(named: "tick")
+      icon.image = Asset.tick.image
       icon.tintColor = TKMStyle.Color.grey66
     }
 
@@ -118,8 +117,7 @@ class DownloadModelView: TKMModelCell {
   }
 
   func updateProgress() {
-    let item = self.item as! DownloadModelItem
-
+    guard let item = $item else { return }
     switch item.state {
     case .downloading:
       let percent = item.downloadingProgressBytes * 100 / item.totalSizeBytes
@@ -134,7 +132,6 @@ class DownloadModelView: TKMModelCell {
   }
 
   override func didSelect() {
-    let item = self.item as! DownloadModelItem
     if let delegate = item.delegate {
       delegate.didTap(downloadItem: item)
     }

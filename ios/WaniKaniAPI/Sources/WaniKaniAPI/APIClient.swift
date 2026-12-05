@@ -1,4 +1,4 @@
-// Copyright 2023 David Sansome
+// Copyright David Sansome
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -25,20 +25,25 @@ public protocol SubjectLevelGetter: AnyObject {
  * You need an API token to use this class.  Use WaniKaniWebClient to get an
  * API token from a username and password.
  */
-@objc(Client)
 public class WaniKaniAPIClient: NSObject {
   public weak var subjectLevelGetter: SubjectLevelGetter!
+
+  // The URL that API paths are appended to, without a trailing slash.
+  public var baseUrl: String
 
   private var apiToken: String
   private let session: URLSession
   private let httpDateFormatter: DateFormatter
 
-  @objc
-  public init(apiToken: String) {
+  public init(apiToken: String, baseUrl: String = WaniKaniAPIClient.defaultBaseUrl) {
     self.apiToken = apiToken
+    self.baseUrl = baseUrl
 
     let sessionConfig = URLSessionConfiguration.default
     sessionConfig.requestCachePolicy = .reloadIgnoringLocalCacheData
+    // The cache policy above only stops reads - without this every response would still be written
+    // to the shared URLCache on disk.
+    sessionConfig.urlCache = nil
     session = URLSession(configuration: sessionConfig)
 
     httpDateFormatter = DateFormatter()
@@ -47,6 +52,8 @@ public class WaniKaniAPIClient: NSObject {
 
     super.init()
   }
+
+  public static let defaultBaseUrl = "https://api.wanikani.com/v2"
 
   public func updateApiToken(_ apiToken: String) {
     self.apiToken = apiToken
@@ -122,7 +129,7 @@ public class WaniKaniAPIClient: NSObject {
   public func user(progress: Progress) -> Promise<TKMUser> {
     progress.totalUnitCount = 1
     return firstly {
-      query(authorize(URL(string: "\(kBaseUrl)/user")!))
+      query(authorize(URL(string: "\(baseUrl)/user")!))
     }.ensure {
       progress.completedUnitCount = 1
     }.map { (data: Response<UserData>) -> TKMUser in
@@ -137,7 +144,7 @@ public class WaniKaniAPIClient: NSObject {
    */
   public func assignments(progress: Progress, updatedAfter: String = "") -> Promise<Assignments> {
     // Build the URL.
-    var url = URLComponents(string: "\(kBaseUrl)/assignments")!
+    var url = URLComponents(string: "\(baseUrl)/assignments")!
     url.queryItems = [
       URLQueryItem(name: "unlocked", value: "true"),
       URLQueryItem(name: "hidden", value: "false"),
@@ -171,7 +178,7 @@ public class WaniKaniAPIClient: NSObject {
   public func studyMaterials(progress: Progress,
                              updatedAfter: String = "") -> Promise<StudyMaterials> {
     // Build the URL.
-    var url = URLComponents(string: "\(kBaseUrl)/study_materials")!
+    var url = URLComponents(string: "\(baseUrl)/study_materials")!
     if !updatedAfter.isEmpty {
       url.queryItems = []
       url.queryItems!.append(URLQueryItem(name: "updated_after",
@@ -197,7 +204,7 @@ public class WaniKaniAPIClient: NSObject {
     progress.totalUnitCount = 1
 
     // Build the URL.
-    let url = URLComponents(string: "\(kBaseUrl)/study_materials?subject_ids=\(subjectId)")!
+    let url = URLComponents(string: "\(baseUrl)/study_materials?subject_ids=\(subjectId)")!
 
     // Fetch the data and convert to a protobuf.
     return firstly {
@@ -217,7 +224,7 @@ public class WaniKaniAPIClient: NSObject {
   public func levelProgressions(progress: Progress,
                                 updatedAfter: String = "") -> Promise<LevelProgressions> {
     // Build the URL.
-    var url = URLComponents(string: "\(kBaseUrl)/level_progressions")!
+    var url = URLComponents(string: "\(baseUrl)/level_progressions")!
     if !updatedAfter.isEmpty {
       url.queryItems = []
       url.queryItems!.append(URLQueryItem(name: "updated_after",
@@ -244,7 +251,7 @@ public class WaniKaniAPIClient: NSObject {
   public func subjects(progress: Progress,
                        updatedAfter: String = "") -> Promise<Subjects> {
     // Build the URL.
-    var url = URLComponents(string: "\(kBaseUrl)/subjects")!
+    var url = URLComponents(string: "\(baseUrl)/subjects")!
     url.queryItems = [
       URLQueryItem(name: "hidden", value: "false"),
     ]
@@ -288,7 +295,7 @@ public class WaniKaniAPIClient: NSObject {
   public func voiceActors(progress: Progress,
                           updatedAfter: String = "") -> Promise<VoiceActors> {
     // Build the URL.
-    var url = URLComponents(string: "\(kBaseUrl)/voice_actors")!
+    var url = URLComponents(string: "\(baseUrl)/voice_actors")!
     if !updatedAfter.isEmpty {
       url.queryItems = [URLQueryItem(name: "updated_after", value: updatedAfter)]
     }
@@ -309,6 +316,50 @@ public class WaniKaniAPIClient: NSObject {
     }
   }
 
+  public typealias ReviewStatistics = (stats: [TKMReviewStatistic], updatedAt: String)
+  /**
+   * Fetches all review statistics. If updatedAfter is empty, all stats are returned, otherwise returns
+   * only the ones modified after that date.
+   */
+  public func reviewStatistics(progress: Progress,
+                               updatedAfter: String = "") -> Promise<ReviewStatistics> {
+    // Build the URL.
+    var url = URLComponents(string: "\(baseUrl)/review_statistics")!
+    url.queryItems = [
+      URLQueryItem(name: "hidden", value: "false"),
+    ]
+    if !updatedAfter.isEmpty {
+      url.queryItems!.append(URLQueryItem(name: "updated_after",
+                                          value: updatedAfter))
+    }
+
+    // Fetch the data and convert to protobufs.
+    return firstly {
+      updatedAfter.isEmpty ?
+        speculativeParallelPagedQuery(url: url.url!, progress: progress, perPage: 1000,
+                                      numPages: 9) :
+        pagedQuery(url: url.url!, progress: progress)
+    }.map { (allData: Response<[Response<ReviewStatisticData>]>) -> ReviewStatistics in
+      var ret = [TKMReviewStatistic]()
+      var seenIds = Set<Int64>()
+      for data in allData.data {
+        guard let id = data.id else {
+          continue
+        }
+        if seenIds.contains(id) {
+          continue
+        }
+        seenIds.insert(id)
+
+        if let objectType = data.object,
+           let subject = data.data.toProto(id: id) {
+          ret.append(subject)
+        }
+      }
+      return (stats: ret, updatedAt: allData.data_updated_at ?? updatedAfter)
+    }
+  }
+
   // MARK: - Sending lesson/review progress
 
   public func sendProgress(_ progress: TKMProgress) -> Promise<Void> {
@@ -319,7 +370,7 @@ public class WaniKaniAPIClient: NSObject {
   }
 
   private func startAssignment(_ progress: TKMProgress) -> Promise<Void> {
-    let url = URL(string: "\(kBaseUrl)/assignments/\(progress.assignment.id)/start")!
+    let url = URL(string: "\(baseUrl)/assignments/\(progress.assignment.id)/start")!
     let body = StartAssignmentRequest(started_at: WaniKaniDate(date: progress.createdAtDate))
 
     return firstly { () -> Promise<Response<AssignmentData>> in
@@ -333,7 +384,7 @@ public class WaniKaniAPIClient: NSObject {
   }
 
   private func createReview(_ progress: TKMProgress) -> Promise<Void> {
-    let url = URL(string: "\(kBaseUrl)/reviews")!
+    let url = URL(string: "\(baseUrl)/reviews")!
     var body = CreateReviewRequest(review: CreateReviewRequest
       .Review(assignment_id: progress.assignment.id,
               incorrect_meaning_answers: Int(progress.meaningWrongCount),
@@ -374,10 +425,10 @@ public class WaniKaniAPIClient: NSObject {
       var method: String
       if let existing = existing {
         method = "PUT"
-        url = URL(string: "\(kBaseUrl)/study_materials/\(existing.id)")!
+        url = URL(string: "\(self.baseUrl)/study_materials/\(existing.id)")!
       } else {
         method = "POST"
-        url = URL(string: "\(kBaseUrl)/study_materials")!
+        url = URL(string: "\(self.baseUrl)/study_materials")!
         body.study_material.subject_id = pb.subjectID
       }
 
@@ -481,7 +532,7 @@ public class WaniKaniAPIClient: NSObject {
         // Fetch the first N-1 pages as one-off queries for individual URLs.
         promises.append(firstly {
           query(authorize(pageUrl.url!))
-        }.map { (response: PaginatedResponse<[DataType]>) -> Void in
+        }.map { (response: PaginatedResponse<[DataType]>) in
           // Add these results to the previous ones.
           results.data_updated_at = response.data_updated_at
           results.data.append(contentsOf: response.data)
@@ -510,7 +561,7 @@ public class WaniKaniAPIClient: NSObject {
     return firstly { () -> DataTaskPromise in
       NSLog("%@ %@", req.httpMethod!, req.url!.absoluteString)
       return session.dataTask(.promise, with: req)
-    }.map { (data, response) -> Type in
+    }.map { data, response -> Type in
       let response = response as! HTTPURLResponse
       let endTime = Date()
 
@@ -549,8 +600,6 @@ public struct WaniKaniJSONDecodeError: Error {
   public let request: URLRequest // The HTTP request.
   public let response: HTTPURLResponse // The HTTP response.
 }
-
-private let kBaseUrl = "https://api.wanikani.com/v2"
 
 // MARK: - JSON decoding
 
@@ -881,6 +930,52 @@ private struct VoiceActorData: Codable {
     case "female": ret.gender = .female
     default:
       break
+    }
+
+    return ret
+  }
+}
+
+/** Response type for /reviews_statistics. */
+private struct ReviewStatisticData: Codable {
+  var subject_id: Int64
+  var created_at: WaniKaniDate
+  var subject_type: String
+  var meaning_correct: Int
+  var meaning_incorrect: Int
+  var meaning_max_streak: Int
+  var meaning_current_streak: Int
+  var reading_correct: Int
+  var reading_incorrect: Int
+  var reading_max_streak: Int
+  var reading_current_streak: Int
+  var percentage_correct: Int
+
+  func toProto(id: Int64?) -> TKMReviewStatistic? {
+    var ret = TKMReviewStatistic()
+    ret.id = id ?? 0
+    ret.subjectID = Int64(subject_id)
+    toProtoDate(created_at) { ret.createdAt = $0 }
+    ret.meaningCorrect = Int32(meaning_correct)
+    ret.meaningIncorrect = Int32(meaning_incorrect)
+    ret.meaningMaxStreak = Int32(meaning_max_streak)
+    ret.meaningCurrentStreak = Int32(meaning_current_streak)
+    ret.readingCorrect = Int32(reading_correct)
+    ret.readingIncorrect = Int32(reading_incorrect)
+    ret.readingMaxStreak = Int32(reading_max_streak)
+    ret.readingCurrentStreak = Int32(reading_current_streak)
+    ret.percentageCorrect = Int32(percentage_correct)
+
+    switch subject_type {
+    case "radical":
+      ret.type = .radical
+    case "kanji":
+      ret.type = .kanji
+    case "vocabulary", "kana_vocabulary":
+      ret.type = .vocabulary
+    default:
+      NSLog("Unknown review statistic subject type: %@", subject_type)
+      return nil
     }
 
     return ret

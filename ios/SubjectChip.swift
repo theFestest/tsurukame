@@ -1,4 +1,4 @@
-// Copyright 2021 David Sansome
+// Copyright David Sansome
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -35,17 +35,20 @@ class SubjectChip: UIView {
   private weak var gradientView: UIView?
   private weak var gradientLayer: CAGradientLayer?
 
-  convenience init(subject: TKMSubject, showMeaning: Bool, delegate: SubjectChipDelegate) {
-    let japaneseText = subject.japaneseText(imageSize: kLabelHeight)
+  convenience init(subject: TKMSubject, showMeaning: Bool, meaningFontSize: CGFloat?,
+                   delegate: SubjectChipDelegate) {
+    let japaneseText = japaneseText(subject, imageSize: kLabelHeight)
     let sideText = showMeaning ? NSAttributedString(string: subject.primaryMeaning) : nil
-    self.init(subject: subject, chipText: japaneseText, sideText: sideText, chipTextColor: .white,
+    self.init(subject: subject, chipText: japaneseText, sideText: sideText,
+              sideTextFontSize: meaningFontSize, chipTextColor: .white,
               chipGradient: TKMStyle.gradient(forSubject: subject), delegate: delegate)
   }
 
   init(subject: TKMSubject?, chipText: NSAttributedString, sideText: NSAttributedString?,
+       sideTextFontSize: CGFloat?,
        chipTextColor: UIColor,
        chipGradient: [Any], delegate: SubjectChipDelegate) {
-    let chipFont = TKMStyle.japaneseFont(size: kLabelHeight)
+    let chipFont = UIFont(name: TKMStyle.japaneseFontName, size: kLabelHeight)!
     let chipLabelFrame = CGRect(x: kLabelInset, y: kLabelInset,
                                 width: textWidth(text: chipText, font: chipFont),
                                 height: kLabelHeight)
@@ -73,8 +76,8 @@ class SubjectChip: UIView {
     var totalFrame = chipGradientFrame
 
     var sideTextLabel: UILabel?
-    if let sideText = sideText {
-      let sideTextFont = UIFont.systemFont(ofSize: 14.0)
+    if let sideText = sideText, let sideTextFontSize = sideTextFontSize {
+      let sideTextFont = UIFont.systemFont(ofSize: sideTextFontSize)
       let sideTextFrame = CGRect(x: chipGradientFrame.maxX + kChipHorizontalSpacing, y: 0,
                                  width: textWidth(text: sideText, font: sideTextFont) +
                                    kChipHorizontalSpacing,
@@ -119,16 +122,16 @@ class SubjectChip: UIView {
   }
 }
 
-private let kChipHeight: CGFloat = 28.0
+private let kChipHeight: CGFloat = UIFontMetrics.default.scaledValue(for: 28.0)
 private let kLabelInset: CGFloat = 6.0
 private let kLabelHeight: CGFloat = kChipHeight - kLabelInset * 2.0
-private let kChipCornerRadius: CGFloat = 6.0
+private let kChipCornerRadius: CGFloat = 8.0
 
-private let kChipHorizontalSpacing: CGFloat = 8.0
+private let kChipHorizontalSpacing: CGFloat = UIFontMetrics.default.scaledValue(for: 8.0)
 
 let kSubjectChipCollectionEdgeInsets = UIEdgeInsets(top: 8.0, left: 16.0, bottom: 8.0,
                                                     right: 16.0)
-private let kChipVerticalSpacing: CGFloat = 3.0
+private let kChipVerticalSpacing: CGFloat = UIFontMetrics.default.scaledValue(for: 3.0)
 
 private func textWidth(text: NSAttributedString, font: UIFont) -> CGFloat {
   let str = NSMutableAttributedString(attributedString: text)

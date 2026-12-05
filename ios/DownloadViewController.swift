@@ -1,4 +1,4 @@
-// Copyright 2022 David Sansome
+// Copyright David Sansome
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -133,7 +133,7 @@ class DownloadViewControllerClass: UITableViewController,
       if let indexPath = self.indexPaths[filename],
          let cell = self.tableView.cellForRow(at: indexPath),
          let view = cell as? DownloadModelView,
-         let item = view.item as? DownloadModelItem {
+         let item = view.$item {
         fn(item)
         view.updateProgress()
       }

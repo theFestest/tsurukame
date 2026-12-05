@@ -1,4 +1,4 @@
-// Copyright 2023 David Sansome
+// Copyright David Sansome
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -26,6 +26,11 @@ protocol LoginViewControllerDelegate: AnyObject {
   func loginComplete()
 }
 
+// Colours for the form on the night background.
+private let kFieldColor = UIColor(red: 0.059, green: 0.094, blue: 0.165, alpha: 1)
+private let kFieldBorderColor = UIColor(red: 0.227, green: 0.290, blue: 0.420, alpha: 1)
+private let kSecondaryOnNight = UIColor(red: 0.620, green: 0.651, blue: 0.722, alpha: 1)
+
 class LoginViewController: UIViewController, UITextFieldDelegate {
   weak var delegate: LoginViewControllerDelegate?
   var forcedEmail: String?
@@ -37,6 +42,7 @@ class LoginViewController: UIViewController, UITextFieldDelegate {
   @IBOutlet private var apiTokenStack: UIStackView!
   @IBOutlet private var apiTokenField: UITextField!
   @IBOutlet private var pasteButton: UIButton!
+  @IBOutlet private var createApiTokenButton: UIButton!
   @IBOutlet private var swapLoginMethodsButton: UIButton!
   @IBOutlet private var privacyPolicyLabel: UILabel!
   @IBOutlet private var privacyPolicyButton: UIButton!
@@ -46,15 +52,18 @@ class LoginViewController: UIViewController, UITextFieldDelegate {
   override func viewDidLoad() {
     super.viewDidLoad()
 
-    TKMStyle.addShadowToView(signInLabel, offset: 0, opacity: 1, radius: 5)
-    TKMStyle.addShadowToView(privacyPolicyLabel, offset: 0, opacity: 1, radius: 2)
-    TKMStyle.addShadowToView(privacyPolicyButton, offset: 0, opacity: 1, radius: 2)
-    TKMStyle.addShadowToView(swapLoginMethodsButton, offset: 0, opacity: 1, radius: 2)
-    TKMStyle.addShadowToView(pasteButton, offset: 0, opacity: 1, radius: 5)
+    // The sign-in screen is always the night sea, whatever the system appearance.
+    overrideUserInterfaceStyle = .dark
+    styleForNight()
 
     if let forcedEmail = forcedEmail {
       emailField.text = forcedEmail
       emailField.isEnabled = false
+    }
+
+    if !FeatureFlags.showUsernamePasswordLogin {
+      swapLoginMethodsButton.isHidden = true
+      privacyPolicyLabel.isHidden = true
     }
 
     emailField.delegate = self
@@ -95,7 +104,121 @@ class LoginViewController: UIViewController, UITextFieldDelegate {
       enabled = !(emailField.text?.isEmpty ?? true) && !(passwordField.text?.isEmpty ?? true)
     }
     signInButton.isEnabled = enabled
-    signInButton.backgroundColor = enabled ? TKMStyle.radicalColor2 : TKMStyle.Color.grey33
+    signInButton.backgroundColor = enabled ? TKMStyle.Color.accent : kFieldBorderColor
+  }
+
+  // MARK: - Appearance
+
+  private func styleForNight() {
+    view.backgroundColor = TKMStyle.Color.night
+
+    // The seal and the app's name above the form.
+    let hanko = HankoView()
+    hanko.transform = CGAffineTransform(rotationAngle: -3 * .pi / 180)
+    hanko.layer.shadowColor = UIColor.black.cgColor
+    hanko.layer.shadowOpacity = 0.35
+    hanko.layer.shadowRadius = 14
+    hanko.layer.shadowOffset = CGSize(width: 0, height: 10)
+    let title = UILabel()
+    title.text = "Tsurukame"
+    title.font = UIFont.systemFont(ofSize: 34, weight: .heavy)
+    title.textColor = TKMStyle.Color.onNight
+    title.accessibilityTraits = .header
+
+    // The sea along the bottom.
+    let waves = WavesView()
+    waves.fillColor = UIColor(red: 0.133, green: 0.192, blue: 0.310, alpha: 1)
+    waves.waveColor = UIColor(red: 0.200, green: 0.278, blue: 0.424, alpha: 1)
+    waves.radius = 32
+
+    // A dim gear in the corner for changing the API server. Rarely needed, so kept out of the way.
+    let serverButton = UIButton(type: .system)
+    serverButton.setImage(UIImage(systemName: "gearshape"), for: .normal)
+    serverButton.tintColor = kSecondaryOnNight.withAlphaComponent(0.6)
+    serverButton.accessibilityLabel = "API server"
+    serverButton.addTarget(self, action: #selector(didTapServerButton), for: .touchUpInside)
+
+    for v in [waves, hanko, title, serverButton] {
+      v.translatesAutoresizingMaskIntoConstraints = false
+    }
+    view.insertSubview(waves, at: 0)
+    view.addSubview(hanko)
+    view.addSubview(title)
+    view.insertSubview(serverButton, belowSubview: activityIndicatorOverlay)
+    NSLayoutConstraint.activate([
+      serverButton.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor),
+      serverButton.trailingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.trailingAnchor,
+                                             constant: -8),
+      serverButton.widthAnchor.constraint(equalToConstant: 44),
+      serverButton.heightAnchor.constraint(equalToConstant: 44),
+
+      waves.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+      waves.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+      waves.bottomAnchor.constraint(equalTo: view.bottomAnchor),
+      waves.heightAnchor.constraint(equalToConstant: 150),
+
+      title.centerXAnchor.constraint(equalTo: signInLabel.centerXAnchor),
+      title.bottomAnchor.constraint(equalTo: signInLabel.topAnchor, constant: -10),
+      hanko.centerXAnchor.constraint(equalTo: signInLabel.centerXAnchor),
+      hanko.bottomAnchor.constraint(equalTo: title.topAnchor, constant: -24),
+      hanko.widthAnchor.constraint(equalToConstant: 96),
+      hanko.heightAnchor.constraint(equalTo: hanko.widthAnchor,
+                                    multiplier: HankoView.aspectRatio),
+      hanko.topAnchor.constraint(greaterThanOrEqualTo: view.safeAreaLayoutGuide.topAnchor,
+                                 constant: 8),
+    ])
+
+    // The storyboard's text shadows were for legibility over the old photo background.
+    for label in [signInLabel!, privacyPolicyLabel!] {
+      label.shadowColor = nil
+    }
+    for button in [signInButton!, pasteButton!, createApiTokenButton!, swapLoginMethodsButton!,
+                   privacyPolicyButton!] {
+      button.titleLabel?.shadowColor = nil
+      button.setTitleShadowColor(nil, for: .normal)
+      button.setTitleShadowColor(nil, for: .disabled)
+    }
+
+    signInLabel.textColor = TKMStyle.Color.onNightSecondary
+    signInLabel.font = UIFont.systemFont(ofSize: 16, weight: .medium)
+    privacyPolicyLabel.textColor = kSecondaryOnNight
+
+    for field in [emailField!, passwordField!, apiTokenField!] {
+      field.borderStyle = .none
+      field.backgroundColor = kFieldColor
+      field.textColor = TKMStyle.Color.onNight
+      field.layer.cornerRadius = 14
+      field.layer.cornerCurve = .continuous
+      field.layer.borderWidth = 1
+      field.layer.borderColor = kFieldBorderColor.cgColor
+      field.leftView = UIView(frame: CGRect(x: 0, y: 0, width: 14, height: 1))
+      field.leftViewMode = .always
+      field.attributedPlaceholder = NSAttributedString(string: field.placeholder ?? "",
+                                                       attributes: [
+                                                         .foregroundColor: kSecondaryOnNight,
+                                                       ])
+    }
+
+    signInButton.layer.cornerRadius = 14
+    signInButton.layer.cornerCurve = .continuous
+    signInButton.setTitleColor(.white, for: .normal)
+    signInButton.setTitleColor(kSecondaryOnNight, for: .disabled)
+    signInButton.titleLabel?.font = UIFont.systemFont(ofSize: 17, weight: .bold)
+
+    // Make the text fields as tall as the Sign in button. Below required so they give way when
+    // collapsed by switching login method.
+    for field in [emailField!, passwordField!, apiTokenField!] {
+      let height = field.heightAnchor
+        .constraint(equalToConstant: signInButton.intrinsicContentSize.height)
+      height.priority = .required - 1
+      height.isActive = true
+    }
+
+    for button in [pasteButton!, createApiTokenButton!, swapLoginMethodsButton!,
+                   privacyPolicyButton!] {
+      button.tintColor = TKMStyle.Color.onNight
+      button.setTitleColor(TKMStyle.Color.onNight, for: .normal)
+    }
   }
 
   // MARK: - Sign In flow
@@ -116,19 +239,29 @@ class LoginViewController: UIViewController, UITextFieldDelegate {
 
         self.delegate?.loginComplete()
       }.catch { error in
-        self.showLoginError(error.localizedDescription)
+        if let wkError = error as? WaniKaniAPI.WaniKaniWebClientError,
+           wkError == .accountHibernating {
+          self.showHibernatingError()
+        } else {
+          self.showLoginError(error.localizedDescription)
+        }
       }
     } else {
       let token = apiTokenField.text!
-      let apiClient = WaniKaniAPIClient(apiToken: token)
+      let apiClient = WaniKaniAPIClient(apiToken: token, baseUrl: Settings.apiBaseUrl)
       let promise = apiClient.user(progress: Progress())
       promise.done { user in
         NSLog("Login success! User is at level: \(user.currentLevel)")
         Settings.userApiToken = token
         Settings.userEmailAddress = ""
         self.delegate?.loginComplete()
-      }.catch { _ in
-        self.showLoginError("Invalid API token!")
+      }.catch { err in
+        if let wkError = err as? WaniKaniAPIError,
+           wkError.message?.contains("hibernating") ?? false {
+          self.showHibernatingError()
+        } else {
+          self.showLoginError("Unable to login with API token! (\(err.localizedDescription))")
+        }
       }
     }
   }
@@ -143,6 +276,7 @@ class LoginViewController: UIViewController, UITextFieldDelegate {
                      self.passwordField.isHidden = !animatingInUserPass
 
                      self.apiTokenStack.isHidden = animatingInUserPass
+                     self.createApiTokenButton.isHidden = animatingInUserPass
 
                      self.emailField.alpha = animatingInUserPass ? 1 : 0
                      self.passwordField.alpha = animatingInUserPass ? 1 : 0
@@ -161,6 +295,11 @@ class LoginViewController: UIViewController, UITextFieldDelegate {
     }
   }
 
+  @IBAction func didTapCreateApiTokenButton(_: Any) {
+    UIApplication.shared
+      .open(URL(string: "https://www.wanikani.com/settings/personal_access_tokens")!)
+  }
+
   // MARK: - Errors and competion
 
   func showLoginError(_ message: String) {
@@ -172,6 +311,12 @@ class LoginViewController: UIViewController, UITextFieldDelegate {
     }
   }
 
+  func showHibernatingError() {
+    present(CommonErrors.getHibernatingAccountAlertController(), animated: true,
+            completion: nil)
+    showActivityIndicatorOverlay(false)
+  }
+
   func showActivityIndicatorOverlay(_ visible: Bool) {
     view.endEditing(true)
     activityIndicatorOverlay.isHidden = !visible
@@ -181,6 +326,12 @@ class LoginViewController: UIViewController, UITextFieldDelegate {
     } else {
       activityIndicator.stopAnimating()
     }
+  }
+
+  // MARK: - API server
+
+  @objc private func didTapServerButton() {
+    ApiBaseUrlAlert.present(from: self) { _ in }
   }
 
   // MARK: - Privacy policy

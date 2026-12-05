@@ -1,4 +1,4 @@
-// Copyright 2018 David Sansome
+// Copyright David Sansome
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -72,6 +72,7 @@ message Kanji {
   reserved 5, 6, 7, 8, 9;
 
   optional string visually_similar_kanji = 10;
+  repeated int64 visually_similar_kanji_ids = 11;
 }
 
 message Vocabulary {
@@ -108,6 +109,10 @@ message Vocabulary {
     COUNTER = 18;
     PRONOUN = 19;
     CONJUNCTION = 20;
+    VERBAL_NOUN = 21;
+    INDEPENDENT_NOUN = 22;
+    KOSOADO_WORD = 23;
+    ONOMATOPOEIA = 24;
   }
   repeated PartOfSpeech parts_of_speech = 4;
 
@@ -265,4 +270,27 @@ message VoiceActor {
   optional Gender gender = 2;
   optional string name = 3;
   optional string description = 4;
+}
+
+message ReviewStatistic {
+  optional int64 id = 1;
+  optional int64 subject_id = 2;
+  optional int32 created_at = 3;
+  enum Type {
+    UNKNOWN = 0;
+    RADICAL = 1;
+    KANJI = 2;
+    VOCABULARY = 3;
+  }
+  optional Type type = 4;
+  optional int32 meaning_correct = 5;
+  optional int32 meaning_incorrect = 6;
+  optional int32 meaning_max_streak = 7;
+  optional int32 meaning_current_streak = 8;
+  optional int32 reading_correct = 9;
+  optional int32 reading_incorrect = 10;
+  optional int32 reading_max_streak = 11;
+  optional int32 reading_current_streak = 12;
+  optional int32 percentage_correct = 13;
+  optional bool hidden = 14;
 }

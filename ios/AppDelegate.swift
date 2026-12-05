@@ -1,4 +1,4 @@
-// Copyright 2023 David Sansome
+// Copyright David Sansome
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -20,137 +20,31 @@ import WaniKaniAPI
 // removing old ones.
 private let kMaxLocalNotifications = 64
 
-class AppDelegate: UIResponder, UIApplicationDelegate, LoginViewControllerDelegate {
-  var window: UIWindow?
-
-  private var storyboard: UIStoryboard!
-  private var navigationController: UINavigationController!
-  private var services: TKMServices!
+class AppDelegate: UIResponder, UIApplicationDelegate {
+  // Owned here rather than by the scene delegate: these outlive any individual scene, and are used
+  // for background fetches that happen while no scene is connected.
+  private(set) var services: TKMServices!
 
   func application(_ application: UIApplication,
                    didFinishLaunchingWithOptions _: [UIApplication.LaunchOptionsKey: Any]? = nil)
     -> Bool {
-    // Uncomment to slow the animation speed on a real device.
-    // window?.layer.speed = .1
-
+    Settings.migrate()
     Screenshotter.setUp()
 
-    window?.setInterfaceStyle(Settings.interfaceStyle)
-    application.setMinimumBackgroundFetchInterval(UIApplication.backgroundFetchIntervalMinimum)
+    if #available(iOS 16.2, *) {
+      ReviewLiveActivityManager.shared.end()
+    }
 
-    storyboard = window!.rootViewController!.storyboard
-    navigationController = (window!.rootViewController as! UINavigationController)
+    application.setMinimumBackgroundFetchInterval(UIApplication.backgroundFetchIntervalMinimum)
     services = TKMServices()
 
-    let nc = NotificationCenter.default
-    nc.addObserver(self, selector: #selector(logout), name: .logout, object: nil)
-
-    if !Settings.userApiToken.isEmpty {
-      setMainViewControllerAnimated(animated: false, clearUserData: false)
-    } else {
-      pushLoginViewController()
-    }
-
     return true
   }
 
-  func application(_: UIApplication,
-                   willContinueUserActivityWithType userActivityType: String) -> Bool {
-    guard let mainVC = findMainViewController() else {
-      return true
+  func applicationWillTerminate(_: UIApplication) {
+    if #available(iOS 16.2, *) {
+      ReviewLiveActivityManager.shared.endAllSynchronously()
     }
-    if userActivityType == SiriShortcutHelper.ShortcutType.reviews.rawValue {
-      if services.localCachingClient.availableReviewCount > 0 {
-        // If the user has 0 reviews proceed to the main view controller. If they have
-        // 1+ reviews then launch directly into reviews.
-        mainVC.performSegue(withIdentifier: "startReviews", sender: nil)
-      }
-    } else if userActivityType == SiriShortcutHelper.ShortcutType.lessons.rawValue {
-      if services.localCachingClient.availableLessonCount > 0 {
-        // If the user has 0 lessons proceed to the main view controller. If they have
-        // 1+ lessons pending then launch directly into lessons.
-        mainVC.performSegue(withIdentifier: "startLessons", sender: nil)
-      }
-    }
-    return true
-  }
-
-  private func findMainViewController() -> MainViewController? {
-    for vc in navigationController.viewControllers {
-      if let vc = vc as? MainViewController {
-        return vc
-      }
-    }
-    return nil
-  }
-
-  private func pushLoginViewController() {
-    let vc = storyboard.instantiateViewController(withIdentifier: "login") as! LoginViewController
-    vc.delegate = self
-    navigationController.setViewControllers([vc], animated: false)
-  }
-
-  private func setMainViewControllerAnimated(animated: Bool, clearUserData: Bool) {
-    services.client = WaniKaniAPIClient(apiToken: Settings.userApiToken)
-    services.localCachingClient = Screenshotter.createLocalCachingClient(client: services.client,
-                                                                         reachability: services
-                                                                           .reachability)
-    services.client.subjectLevelGetter = services.localCachingClient
-
-    if !Screenshotter.isActive {
-      // Ask for notification permissions.
-      let unc = UNUserNotificationCenter.current()
-      unc.requestAuthorization(options: [.badge, .alert]) { _, _ in }
-    }
-
-    let pushMainViewController = { () in
-      let vc = self.storyboard
-        .instantiateViewController(withIdentifier: "main") as! MainViewController
-      vc.setup(services: self.services)
-      self.navigationController.setViewControllers([vc], animated: animated)
-    }
-
-    // Do a sync before pushing the main view controller if this was a new login.
-    if clearUserData {
-      services.localCachingClient.clearAllData()
-      services.localCachingClient.sync(quick: true, progress: Progress(totalUnitCount: -1))
-        .finally {
-          pushMainViewController()
-        }
-    } else {
-      pushMainViewController()
-    }
-  }
-
-  // MARK: - LoginViewControllerDelegate
-
-  func loginComplete() {
-    setMainViewControllerAnimated(animated: true, clearUserData: true)
-  }
-
-  // MARK: - Notification observers
-
-  @objc
-  private func logout(_: Notification?) {
-    Settings.userApiToken = ""
-    Settings.userEmailAddress = ""
-    services.localCachingClient.clearAllDataAndClose()
-    services.localCachingClient = nil
-
-    pushLoginViewController()
-  }
-
-  func applicationDidBecomeActive(_: UIApplication) {
-    services.reachability.startNotifier()
-
-    if let vc = navigationController.topViewController as? MainViewController {
-      vc.refresh(quick: true)
-    }
-  }
-
-  func applicationWillResignActive(_: UIApplication) {
-    services.reachability.stopNotifier()
-    updateAppBadgeCount()
   }
 
   func application(_: UIApplication,
@@ -167,7 +61,7 @@ class AppDelegate: UIResponder, UIApplicationDelegate, LoginViewControllerDelega
     }
   }
 
-  private func updateAppBadgeCount() {
+  func updateAppBadgeCount() {
     if !Settings.notificationsAllReviews, !Settings.notificationsBadging {
       return
     }
@@ -215,7 +109,8 @@ class AppDelegate: UIResponder, UIApplicationDelegate, LoginViewControllerDelega
 
           let triggerTimeInterval = startInterval + (Double(hour) * 60 * 60)
           if triggerTimeInterval <= 0 {
-            // UNTimeIntervalNotificationTrigger sometimes crashes with a negative triggerTimeInterval.
+            // UNTimeIntervalNotificationTrigger sometimes crashes with a negative
+            // triggerTimeInterval.
             continue
           }
           let identifier = "badge-\(hour)"
@@ -227,6 +122,10 @@ class AppDelegate: UIResponder, UIApplicationDelegate, LoginViewControllerDelega
           if settings.badgeSetting == .enabled, Settings.notificationsBadging {
             content.badge = NSNumber(value: cumulativeReviews)
           }
+          if settings.soundSetting == .enabled, Settings.notificationSounds {
+            content.sound = UNNotificationSound.default
+          }
+
           let trigger = UNTimeIntervalNotificationTrigger(timeInterval: triggerTimeInterval,
                                                           repeats: false)
           let request = UNNotificationRequest(identifier: identifier, content: content,
@@ -240,5 +139,79 @@ class AppDelegate: UIResponder, UIApplicationDelegate, LoginViewControllerDelega
         }
       }
     }
+  }
+
+  override func canPerformAction(_ action: Selector, withSender sender: Any?) -> Bool {
+    if action == #selector(zoomIn) ||
+      action == #selector(zoomOut) ||
+      action == #selector(zoomReset) {
+      return true
+    }
+    if action == #selector(handleRefreshAction(_:)) {
+      return NavigationController.shared?.topViewController is MainViewController
+    }
+    return super.canPerformAction(action, withSender: sender)
+  }
+
+  @objc func zoomIn() {
+    NavigationController.shared?.zoomIn()
+  }
+
+  @objc func zoomOut() {
+    NavigationController.shared?.zoomOut()
+  }
+
+  @objc func zoomReset() {
+    NavigationController.shared?.zoomReset()
+  }
+
+  @objc func handleRefreshAction(_: Any) {
+    if let vc = NavigationController.shared?.topViewController as? MainViewController {
+      vc.refresh(quick: false)
+    }
+  }
+
+  override func buildMenu(with builder: UIMenuBuilder) {
+    super.buildMenu(with: builder)
+    guard builder.system == .main else { return }
+
+    #if !targetEnvironment(macCatalyst)
+      // Add Zoom functionality only on Mac Designed for iPad
+      if ProcessInfo.processInfo.isiOSAppOnMac {
+        // Removes unused system Format menu to avoid conflicts with Zoom menu
+        builder.remove(menu: .format)
+
+        let zoomIn = UIKeyCommand(title: "Zoom In",
+                                  action: #selector(NavigationController.zoomIn),
+                                  input: "+",
+                                  modifierFlags: .command)
+        let zoomOut = UIKeyCommand(title: "Zoom Out",
+                                   action: #selector(NavigationController.zoomOut),
+                                   input: "-",
+                                   modifierFlags: .command)
+        let zoomReset = UIKeyCommand(title: "Actual Size",
+                                     action: #selector(NavigationController.zoomReset),
+                                     input: "0",
+                                     modifierFlags: .command)
+
+        let zoomMenu = UIMenu(title: "Zoom",
+                              image: nil,
+                              identifier: UIMenu.Identifier("app.tsurukame.menu.zoom"),
+                              children: [zoomIn, zoomOut, zoomReset])
+
+        builder.insertChild(zoomMenu, atEndOfMenu: .view)
+      }
+    #endif
+
+    let refreshCommand = UIKeyCommand(title: "Full Refresh",
+                                      action: #selector(handleRefreshAction(_:)),
+                                      input: "r",
+                                      modifierFlags: [.command, .shift]) // ⇧⌘R
+
+    let refreshMenu = UIMenu(title: "",
+                             options: .displayInline,
+                             children: [refreshCommand])
+
+    builder.insertChild(refreshMenu, atEndOfMenu: .view)
   }
 }

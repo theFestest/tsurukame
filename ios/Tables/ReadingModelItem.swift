@@ -1,4 +1,4 @@
-// Copyright 2022 David Sansome
+// Copyright David Sansome
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -27,14 +27,14 @@ class ReadingModelItem: AttributedModelItem {
   func setAudio(_ audio: Audio, subjectID: Int64) {
     self.audio = audio
     audioSubjectID = subjectID
-    rightButtonImage = UIImage(named: "baseline_volume_up_black_24pt")
+    rightButtonImage = Asset.baselineVolumeUpBlack24pt.image
     rightButtonCallback = { [unowned self] (_: AttributedModelCell) in
       self.playAudio()
     }
   }
 
-  override func cellClass() -> AnyClass! {
-    ReadingModelCell.self
+  override var cellFactory: TableModelCellFactory {
+    .fromDefaultConstructor(cellClass: ReadingModelCell.self)
   }
 
   func playAudio() {
@@ -49,14 +49,14 @@ class ReadingModelItem: AttributedModelItem {
 }
 
 class ReadingModelCell: AttributedModelCell, AudioDelegate {
-  override func update(with baseItem: TKMModelItem!) {
-    super.update(with: baseItem)
-    let item = baseItem as! ReadingModelItem
+  @TypedModelItem var readingItem: ReadingModelItem
 
-    if item.audioSubjectID != 0 {
-      item.audioDelegate = self
+  override func update() {
+    super.update()
+    if readingItem.audioSubjectID != 0 {
+      readingItem.audioDelegate = self
     } else {
-      item.audioDelegate = nil
+      readingItem.audioDelegate = nil
     }
   }
 
@@ -66,10 +66,10 @@ class ReadingModelCell: AttributedModelCell, AudioDelegate {
       rightButton?.isEnabled = false
     case .playing:
       rightButton?.isEnabled = true
-      rightButton?.setImage(UIImage(named: "baseline_stop_black_24pt"), for: .normal)
+      rightButton?.setImage(Asset.baselineStopBlack24pt.image, for: .normal)
     case .finished:
       rightButton?.isEnabled = true
-      rightButton?.setImage(UIImage(named: "baseline_volume_up_black_24pt"), for: .normal)
+      rightButton?.setImage(Asset.baselineVolumeUpBlack24pt.image, for: .normal)
     }
   }
 }

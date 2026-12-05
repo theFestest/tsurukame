@@ -1,4 +1,4 @@
-// Copyright 2023 David Sansome
+// Copyright David Sansome
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -23,6 +23,8 @@ class ReviewSession {
   public private(set) var completedReviews = [ReviewItem]()
   private var activeQueueSize = 1
 
+  private var isPracticeSession = false
+
   private var activeTaskIndex = 0 // An index into activeQueue.
   public private(set) var activeTaskType: TaskType!
   public private(set) var activeTask: ReviewItem!
@@ -33,19 +35,30 @@ class ReviewSession {
   public private(set) var tasksAnswered = 0
   public private(set) var reviewsCompleted = 0
 
-  public var wrappingUp: Bool = false
+  public var wrappingUp: Bool = false {
+    didSet {
+      if wrappingUp, let task = activeTask {
+        if !task.hasAttempts(), let index = activeQueue.firstIndex(where: { $0 === task }) {
+          activeQueue.remove(at: index)
+          reviewQueue.append(task)
+        }
+      }
+    }
+  }
 
-  init(services: TKMServices, items: [ReviewItem]) {
+  init(services: TKMServices, items: [ReviewItem], isPracticeSession: Bool = false) {
     self.services = services
     reviewQueue = items
+    self.isPracticeSession = isPracticeSession
 
-    if Settings.groupMeaningReading {
+    if Settings.groupMeaningReading || (Settings.ankiMode &&
+      Settings.ankiModeCombineReadingMeaning && Settings.ankiModeTaskType == .both) || self
+      .isPracticeSession {
       activeQueueSize = 1
     } else {
       activeQueueSize = Int(Settings.reviewBatchSize)
     }
 
-    sortReviewQueue()
     refillActiveQueue()
   }
 
@@ -68,34 +81,94 @@ class ReviewSession {
     activeTask != nil
   }
 
+  public var canWrapUp: Bool {
+    if activeQueue.isEmpty {
+      return false
+    }
+    for item in activeQueue {
+      if item.hasAttempts() {
+        return true
+      }
+    }
+    return false
+  }
+
   public var activeAssignment: TKMAssignment! {
     activeTask.assignment
   }
 
   public func nextTask() {
-    activeTaskIndex = Int(arc4random_uniform(UInt32(activeQueue.count)))
+    guard !activeQueue.isEmpty else {
+      return
+    }
+
+    if Settings.groupMeaningReading || isPracticeSession,
+       activeTask != nil,
+       !activeTask.answeredMeaning || !activeTask.answeredReading,
+       activeTask.returnDelay == 0,
+       let taskIndex = activeQueue.firstIndex(where: { $0 === activeTask }) {
+      // Stay on current task for back-to-back after correct answer
+      activeTaskIndex = taskIndex
+    } else {
+      // Normal mode: find eligible tasks or pull from reviewQueue
+      var eligibleIndices = activeQueue.indices.filter { activeQueue[$0].returnDelay == 0 }
+      if eligibleIndices.isEmpty, !wrappingUp, !reviewQueue.isEmpty {
+        let item = reviewQueue.removeFirst()
+        activeQueue.append(item)
+        eligibleIndices = [activeQueue.count - 1]
+      } else if eligibleIndices.isEmpty {
+        eligibleIndices = Array(activeQueue.indices)
+      }
+
+      // Decrement skip counts for all items
+      for i in activeQueue.indices {
+        if activeQueue[i].returnDelay > 0 {
+          activeQueue[i].returnDelay -= 1
+        }
+      }
+
+      activeTaskIndex = eligibleIndices.randomElement()!
+    }
     activeTask = activeQueue[activeTaskIndex]
-    activeSubject = services.localCachingClient.getSubject(id: activeTask.assignment.subjectID)!
-    activeStudyMaterials =
-      services.localCachingClient
-        .getStudyMaterial(subjectId: activeTask.assignment.subjectID)
+
+    if let subject = activeTask.subject {
+      activeSubject = subject
+      activeStudyMaterials = nil
+    } else {
+      activeSubject = services.localCachingClient.getSubject(id: activeTask.assignment.subjectID)!
+      activeStudyMaterials =
+        services.localCachingClient.getStudyMaterial(subjectId: activeTask.assignment.subjectID)
+    }
 
     // Choose whether to ask the meaning or the reading.
-    if activeTask.answeredMeaning {
+    if activeTask.answeredMeaning || activeSubject.meanings.isEmpty {
       activeTaskType = .reading
     } else if activeTask.answeredReading || activeSubject.readings.isEmpty {
       activeTaskType = .meaning
-    } else if Settings.groupMeaningReading {
+    } else if Settings.groupMeaningReading || (Settings.ankiMode &&
+      Settings.ankiModeCombineReadingMeaning && Settings.ankiModeTaskType == .both) ||
+      isPracticeSession {
       activeTaskType = Settings.meaningFirst ? .meaning : .reading
     } else {
       activeTaskType = TaskType.random()
     }
   }
 
+  public func markOtherHalfCorrect(isPracticeSession: Bool) -> MarkResult {
+    activeTaskType = activeTaskType == .meaning ? .reading : .meaning
+    return markAnswer(.Correct, isPracticeSession: isPracticeSession)
+  }
+
   public func moveActiveTaskToEnd() {
     activeQueue.remove(at: activeTaskIndex)
     activeTask.reset()
     reviewQueue.append(activeTask)
+    refillActiveQueue()
+  }
+
+  public func excludeTask() {
+    activeQueue.remove(at: activeTaskIndex)
+    activeTask.reset()
     refillActiveQueue()
   }
 
@@ -106,7 +179,8 @@ class ReviewSession {
   }
 
   private var lastMarkAnswerWasFirstTime = false
-  public func markAnswer(_ result: AnswerResult) -> MarkResult {
+  public func markAnswer(_ result: AnswerResult,
+                         isPracticeSession: Bool = false) -> MarkResult {
     var firstTimeAnswered = false
     switch activeTaskType {
     case .meaning:
@@ -149,22 +223,33 @@ class ReviewSession {
     case .Correct:
       tasksAnswered += 1
       tasksAnsweredCorrectly += 1
+      activeTask.returnDelay = 0
 
     case .Incorrect:
       tasksAnswered += 1
+      // show this number of items before repeating this one:
+      activeTask.returnDelay = Settings.incorrectAnswerReturnDelay
 
     case .OverrideAnswerCorrect:
       tasksAnsweredCorrectly += 1
+      activeTask.returnDelay = 0
 
+    case .Exclude:
+      fatalError()
     case .AskAgainLater:
       // Handled above.
       fatalError()
     }
 
     // Remove it from the active queue if that was the last part.
+    let shouldIgnoreReading: Bool = activeSubject.hasKanji && Settings.skipKanjiReadings
+    let answeredReading: Bool = activeTask.answeredReading || activeSubject
+      .readings.isEmpty
     let isSubjectFinished =
-      activeTask.answeredMeaning && (activeTask.answeredReading || activeSubject.readings.isEmpty)
-    let didLevelUp = (!activeTask.answer.readingWrong && !activeTask.answer.meaningWrong)
+      (activeTask.answeredMeaning || activeSubject.meanings.isEmpty) &&
+      (shouldIgnoreReading || answeredReading)
+    let didLevelUp = (!activeTask.answer.readingWrong && !activeTask.answer
+      .meaningWrong && !isPracticeSession)
     let newSrsStage =
       didLevelUp ? activeAssignment.srsStage.next : activeAssignment.srsStage
         .previous
@@ -183,7 +268,9 @@ class ReviewSession {
         }
       }
 
-      _ = services.localCachingClient!.sendProgress([activeTask.answer])
+      if !isPracticeSession {
+        _ = services.localCachingClient!.sendProgress([activeTask.answer])
+      }
 
       reviewsCompleted += 1
       completedReviews.append(activeTask)
@@ -204,121 +291,13 @@ class ReviewSession {
     _ = services.localCachingClient?.updateStudyMaterial(activeStudyMaterials!)
   }
 
-  private func sortReviewType() {
-    // Settings.secondaryReviewOrder -> (radical, kanji, vocab) order ranks
-    var subjectOrder = [UInt: (Int, Int, Int)]()
-    // Instead of more complex logic, let's have structed data and few sorting cases
-    subjectOrder[SecondaryReviewOrder.unsorted.rawValue] = (0, 0, 0) // Default, no sort
-    subjectOrder[SecondaryReviewOrder.radicalKanjiVocabulary.rawValue] = (1, 2, 3)
-    subjectOrder[SecondaryReviewOrder.radicalVocabularyKanji.rawValue] = (1, 3, 2)
-    subjectOrder[SecondaryReviewOrder.kanjiRadicalVocabulary.rawValue] = (2, 1, 3)
-    subjectOrder[SecondaryReviewOrder.kanjiVocabularyRadical.rawValue] = (3, 1, 2)
-    subjectOrder[SecondaryReviewOrder.vocabularyRadicalKanji.rawValue] = (2, 3, 1)
-    subjectOrder[SecondaryReviewOrder.vocabularyKanjiRadical.rawValue] = (3, 2, 1)
-
-    let (radicalRank, kanjiRank, vocabRank) = subjectOrder[Settings.secondaryReviewOrder.rawValue]!
-
-    let subjectRank = [TKMSubject.TypeEnum.radical.rawValue: radicalRank,
-                       TKMSubject.TypeEnum.kanji.rawValue: kanjiRank,
-                       TKMSubject.TypeEnum.vocabulary.rawValue: vocabRank]
-
-    switch Settings.secondaryReviewOrder {
-    case .radicalKanjiVocabulary: fallthrough
-    case .radicalVocabularyKanji: fallthrough
-    case .kanjiRadicalVocabulary: fallthrough
-    case .kanjiVocabularyRadical: fallthrough
-    case .vocabularyRadicalKanji: fallthrough
-    case .vocabularyKanjiRadical:
-      reviewQueue.sort { (a, b: ReviewItem) -> Bool in
-        if subjectRank[a.assignment.subjectType.rawValue]! <
-          subjectRank[b.assignment.subjectType.rawValue]! { return true }
-        if subjectRank[a.assignment.subjectType.rawValue]! >
-          subjectRank[b.assignment.subjectType.rawValue]! { return false }
-        return false
-      }
-    case .unsorted:
-      break
-
-    @unknown default:
-      fatalError()
+  func setExclude(_ exclude: Bool) {
+    if activeStudyMaterials == nil {
+      activeStudyMaterials = TKMStudyMaterials()
+      activeStudyMaterials!.subjectID = activeSubject.id
     }
-  }
-
-  private func sortReviewQueue() {
-    reviewQueue.shuffle()
-    switch Settings.reviewOrder {
-    case .ascendingSRSStage:
-      reviewQueue.sort { (a, b: ReviewItem) -> Bool in
-        if a.assignment.srsStage < b.assignment.srsStage { return true }
-        if a.assignment.srsStage > b.assignment.srsStage { return false }
-        if a.assignment.subjectType.rawValue < b.assignment.subjectType.rawValue { return true }
-        if a.assignment.subjectType.rawValue > b.assignment.subjectType.rawValue { return false }
-        return false
-      }
-    case .descendingSRSStage:
-      reviewQueue.sort { (a, b: ReviewItem) -> Bool in
-        if a.assignment.srsStage < b.assignment.srsStage { return false }
-        if a.assignment.srsStage > b.assignment.srsStage { return true }
-        if a.assignment.subjectType.rawValue < b.assignment.subjectType.rawValue { return true }
-        if a.assignment.subjectType.rawValue > b.assignment.subjectType.rawValue { return false }
-        return false
-      }
-    case .currentLevelFirst:
-      reviewQueue.sort { (a, b: ReviewItem) -> Bool in
-        if a.assignment.level < b.assignment.level { return false }
-        if a.assignment.level > b.assignment.level { return true }
-        if a.assignment.subjectType.rawValue < b.assignment.subjectType.rawValue { return true }
-        if a.assignment.subjectType.rawValue > b.assignment.subjectType.rawValue { return false }
-        return false
-      }
-    case .lowestLevelFirst:
-      reviewQueue.sort { (a, b: ReviewItem) -> Bool in
-        if a.assignment.level < b.assignment.level { return true }
-        if a.assignment.level > b.assignment.level { return false }
-        if a.assignment.subjectType.rawValue < b.assignment.subjectType.rawValue { return true }
-        if a.assignment.subjectType.rawValue > b.assignment.subjectType.rawValue { return false }
-        return false
-      }
-    case .newestAvailableFirst:
-      reviewQueue.sort { (a, b: ReviewItem) -> Bool in
-        if a.assignment.availableAt < b.assignment.availableAt { return false }
-        if a.assignment.availableAt > b.assignment.availableAt { return true }
-        if a.assignment.subjectType.rawValue < b.assignment.subjectType.rawValue { return true }
-        if a.assignment.subjectType.rawValue > b.assignment.subjectType.rawValue { return false }
-        return false
-      }
-    case .oldestAvailableFirst:
-      reviewQueue.sort { (a, b: ReviewItem) -> Bool in
-        if a.assignment.availableAt < b.assignment.availableAt { return true }
-        if a.assignment.availableAt > b.assignment.availableAt { return false }
-        if a.assignment.subjectType.rawValue < b.assignment.subjectType.rawValue { return true }
-        if a.assignment.subjectType.rawValue > b.assignment.subjectType.rawValue { return false }
-        return false
-      }
-    case .longestRelativeWait:
-      reviewQueue.sort { (a, b: ReviewItem) -> Bool in
-        if availableRatio(a.assignment) < availableRatio(b.assignment) { return false }
-        if availableRatio(a.assignment) > availableRatio(b.assignment) { return true }
-        if a.assignment.subjectType.rawValue < b.assignment.subjectType.rawValue { return true }
-        if a.assignment.subjectType.rawValue > b.assignment.subjectType.rawValue { return false }
-        return false
-      }
-    case .random:
-      break
-
-    @unknown default:
-      fatalError()
-    }
-    // Apply (secondary) review type sort, if applicable.
-    sortReviewType()
-  }
-
-  private func availableRatio(_ assignment: TKMAssignment) -> TimeInterval {
-    let truncatedDate =
-      Date(timeIntervalSince1970: Double((Int(Date().timeIntervalSince1970) / 3600) * 3600))
-    let subject = services.localCachingClient.getSubject(id: assignment.subjectID)!
-    return truncatedDate.timeIntervalSince(assignment.availableAtDate) / assignment.srsStage
-      .duration(subject)
+    _ = services.localCachingClient?.setExcluded(studyMaterials: &activeStudyMaterials!,
+                                                 shouldExclude: exclude)
   }
 
   private func refillActiveQueue() {

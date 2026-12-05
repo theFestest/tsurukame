@@ -1,4 +1,4 @@
-// Copyright 2023 David Sansome
+// Copyright David Sansome
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -52,26 +52,72 @@ class ReviewItem: NSObject {
   class func readyForReview(assignments: [TKMAssignment],
                             localCachingClient: LocalCachingClient) -> [ReviewItem] {
     filterReadyItems(assignments: assignments,
-                     localCachingClient: localCachingClient) { (assignment) -> Bool in
+                     localCachingClient: localCachingClient) { assignment -> Bool in
       assignment.isReviewStage && assignment.availableAtDate.timeIntervalSinceNow < 0
+    }
+  }
+
+  class func readyForRecentMistakesReview(assignments: [TKMAssignment],
+                                          localCachingClient: LocalCachingClient) -> [ReviewItem] {
+    filterReadyItems(assignments: assignments,
+                     localCachingClient: localCachingClient) { assignment -> Bool in
+      assignment.isReviewStage
+    }
+  }
+
+  class func readyForRecentLessonReview(assignments: [TKMAssignment],
+                                        localCachingClient: LocalCachingClient) -> [ReviewItem] {
+    filterReadyItems(assignments: assignments,
+                     localCachingClient: localCachingClient) { assignment -> Bool in
+      assignment.isReviewStage
+    }
+  }
+
+  class func readyForAlreadyPassedApprenticeReview(assignments: [TKMAssignment],
+                                                   localCachingClient: LocalCachingClient)
+    -> [ReviewItem] {
+    filterReadyItems(assignments: assignments,
+                     localCachingClient: localCachingClient) { assignment -> Bool in
+      assignment.hasPassedAt && assignment.srsStage < .guru1
+    }
+  }
+
+  class func readyForLeechReview(assignments: [TKMAssignment],
+                                 localCachingClient: LocalCachingClient)
+    -> [ReviewItem] {
+    filterReadyItems(assignments: assignments,
+                     localCachingClient: localCachingClient) { assignment -> Bool in
+      assignment.hasPassedAt && !assignment.hasBurnedAt
+    }
+  }
+
+  class func readyForBurnedReview(assignments: [TKMAssignment],
+                                  localCachingClient: LocalCachingClient) -> [ReviewItem] {
+    filterReadyItems(assignments: assignments,
+                     localCachingClient: localCachingClient) { assignment -> Bool in
+      assignment.isBurned
     }
   }
 
   class func readyForLessons(assignments: [TKMAssignment],
                              localCachingClient: LocalCachingClient) -> [ReviewItem] {
     filterReadyItems(assignments: assignments,
-                     localCachingClient: localCachingClient) { (assignment) -> Bool in
+                     localCachingClient: localCachingClient) { assignment -> Bool in
       assignment.isLessonStage
     }
   }
 
   let assignment: TKMAssignment
+  let subject: TKMSubject?
+
   var answeredReading = false
   var answeredMeaning = false
   var answer = TKMProgress()
+  var returnDelay = 0
 
-  init(assignment: TKMAssignment) {
+  init(assignment: TKMAssignment, subject: TKMSubject? = nil) {
     self.assignment = assignment
+    self.subject = subject
     answer.assignment = assignment
     answer.isLesson = assignment.isLessonStage
   }
@@ -100,6 +146,11 @@ class ReviewItem: NSObject {
       return false
     }
     return assignment.subjectID <= other.assignment.subjectID
+  }
+
+  func hasAttempts() -> Bool {
+    answer.hasMeaningWrong || answer.hasReadingWrong ||
+      answeredMeaning || answeredReading
   }
 
   func reset() {

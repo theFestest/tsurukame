@@ -1,4 +1,4 @@
-// Copyright 2023 David Sansome
+// Copyright David Sansome
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -17,10 +17,14 @@ import WaniKaniAPI
 
 private let kSectionHeaderHeight: CGFloat = 38.0
 private let kSectionFooterHeight: CGFloat = 0.0
-private let kFontSize: CGFloat = 14.0
 
-private let kMeaningSynonymColor = UIColor(red: 0.231, green: 0.6, blue: 0.988, alpha: 1)
-private let kFont = TKMStyle.japaneseFont(size: kFontSize)
+private let kFontSize: CGFloat = {
+  let bodyFontDescriptor = UIFontDescriptor.preferredFontDescriptor(withTextStyle: .body)
+  return bodyFontDescriptor.pointSize
+}()
+
+// User-added synonyms are marked in the accent colour.
+private let kMeaningSynonymColor = TKMStyle.Color.accent
 
 private func join(_ arr: [NSAttributedString], with joinString: String) -> NSAttributedString {
   let ret = NSMutableAttributedString()
@@ -39,19 +43,21 @@ private func renderMeanings(subject: TKMSubject,
   var strings = [NSAttributedString]()
   for meaning in subject.meanings {
     if meaning.type == .primary {
-      strings.append(attrString(meaning.meaning))
+      strings.append(attrString(meaning.meaning.trimmingCharacters(in: .whitespacesAndNewlines)))
     }
   }
   if let studyMaterials = studyMaterials {
     for meaning in studyMaterials.meaningSynonyms {
-      strings.append(attrString(meaning, attrs: [.foregroundColor: kMeaningSynonymColor]))
+      strings.append(attrString(meaning.trimmingCharacters(in: .whitespacesAndNewlines),
+                                attrs: [.foregroundColor: kMeaningSynonymColor]))
     }
   }
   for meaning in subject.meanings {
     if meaning.type != .primary, meaning.type != .blacklist,
-       meaning.type != .auxiliaryWhitelist || !subject.hasRadical || Settings.showOldMnemonic {
+       meaning.type != .auxiliaryWhitelist || (subject.hasRadical && Settings.showOldMnemonic) {
       let font = UIFont.systemFont(ofSize: kFontSize, weight: .light)
-      strings.append(attrString(meaning.meaning, attrs: [.font: font]))
+      strings.append(attrString(meaning.meaning.trimmingCharacters(in: .whitespacesAndNewlines),
+                                attrs: [.font: font]))
     }
   }
   return join(strings, with: ", ")
@@ -61,23 +67,21 @@ private func renderReadings(readings: [TKMReading], primaryOnly: Bool) -> NSAttr
   var strings = [NSAttributedString]()
   for reading in readings {
     if reading.isPrimary {
-      var font = TKMStyle.japaneseFontLight(size: kFontSize)
+      var font = UIFont.systemFont(ofSize: kFontSize, weight: .regular)
       if !primaryOnly, readings.count > 1 {
-        font = TKMStyle.japaneseFontBold(size: kFontSize)
+        font = UIFont.systemFont(ofSize: kFontSize, weight: .bold)
       }
       strings
         .append(attrString(reading.displayText(useKatakanaForOnyomi: Settings.useKatakanaForOnyomi),
-                           attrs: [.font: font]))
+                           attrs: [.font: font as Any]))
     }
   }
   if !primaryOnly {
-    let font = TKMStyle.japaneseFontLight(size: kFontSize)
     for reading in readings {
       if !reading.isPrimary {
         strings
           .append(attrString(reading
-              .displayText(useKatakanaForOnyomi: Settings.useKatakanaForOnyomi),
-            attrs: [.font: font]))
+              .displayText(useKatakanaForOnyomi: Settings.useKatakanaForOnyomi)))
       }
     }
   }
@@ -92,7 +96,7 @@ private func attrString(_ string: String,
 
 private func defaultStringAttrs() -> [NSAttributedString.Key: Any] {
   [.foregroundColor: TKMStyle.Color.label,
-   .backgroundColor: TKMStyle.Color.cellBackground]
+   .backgroundColor: UIColor.clear]
 }
 
 private func dateFormatter(dateStyle: DateFormatter.Style,
@@ -108,8 +112,11 @@ class SubjectDetailsView: UITableView, SubjectChipDelegate {
 
   required init?(coder: NSCoder) {
     super.init(coder: coder)
-    sectionHeaderHeight = kSectionHeaderHeight
-    estimatedSectionHeaderHeight = kSectionHeaderHeight
+
+    let scaledSectionHeaderHeight = UIFontMetrics.default.scaledValue(for: kSectionHeaderHeight)
+
+    sectionHeaderHeight = scaledSectionHeaderHeight
+    estimatedSectionHeaderHeight = scaledSectionHeaderHeight
     sectionFooterHeight = kSectionFooterHeight
     estimatedSectionFooterHeight = kSectionFooterHeight
   }
@@ -118,44 +125,191 @@ class SubjectDetailsView: UITableView, SubjectChipDelegate {
   private weak var subjectDelegate: SubjectDelegate!
 
   private var readingItem: ReadingModelItem?
-  private var tableModel: TableModel?
+  private var tableModel: MutableTableModel?
   private var lastSubjectChipTapped: SubjectChip?
 
-  private var subject: TKMSubject!
   private var studyMaterials: TKMStudyMaterials!
   private var studyMaterialsChanged = false
-  private var assignment: TKMAssignment?
-  private var task: ReviewItem?
+  private var synonymSection: Int?
+
+  // Items that are hidden, and will be shown when the Show All button is pressed.
+  private var hiddenIndexPaths = [IndexPath]()
+
+  // Button that shows all the hiddenIndexPaths.
+  private var showAllButton: IndexPath?
 
   public func setup(services: TKMServices, delegate: SubjectDelegate) {
     self.services = services
     subjectDelegate = delegate
+    backgroundColor = TKMStyle.Color.background
   }
 
   public func saveStudyMaterials() {
-    if studyMaterialsChanged {
-      _ = services.localCachingClient.updateStudyMaterial(studyMaterials)
-      studyMaterialsChanged = false
+    if !studyMaterialsChanged {
+      return
+    }
+
+    if let synonymSection = synonymSection {
+      // Each synonym will have an EditableTextModelItem in this section.
+      var synonyms = [String]()
+      let rows = tableModel!.tableView(tableModel!.tableView,
+                                       numberOfRowsInSection: synonymSection)
+      for row in 0 ..< rows {
+        let item = tableModel?.item(inSection: synonymSection, atRow: row)
+        guard let item = item as? EditableTextModelItem else { continue }
+
+        // Don't count hidden items - they were old synonyms that were deleted.
+        if tableModel!.isIndexPathHidden(IndexPath(row: row, section: synonymSection)) {
+          continue
+        }
+
+        let text = item.text.string.lowercased().trimmingCharacters(in: .whitespacesAndNewlines)
+        if !text.isEmpty {
+          synonyms.append(text)
+        }
+      }
+      studyMaterials.meaningSynonyms = synonyms
+    }
+
+    _ = services.localCachingClient.updateStudyMaterial(studyMaterials)
+    studyMaterialsChanged = false
+  }
+
+  // Note: as there is only one option right now, this function is not called if
+  // Settings.allowExcludeItems is false
+  private func addOptions(_ subject: TKMSubject,
+                          studyMaterials _: TKMStudyMaterials?,
+                          toModel model: MutableTableModel) -> IndexPath? {
+    let sectionIndexPath = model.add(section: "Options")
+    let isExcluded = services.localCachingClient.isExcluded(studyMaterials: studyMaterials)
+
+    let item = SwitchModelItem(style: .subtitle,
+                               title: "Exclude this item",
+                               subtitle: "Excluded items do not appear in lessons or reviews.\nYou can exclude items that you are not interesting in learning.",
+                               on: isExcluded)
+    // This row is often the last thing above the lesson page control, so only the switch itself
+    // should exclude the item - not a stray tap anywhere on the row.
+    item.togglesOnRowTap = false
+    item.switchHandler = { [unowned self, unowned item] in
+      let exclude = $0.isOn
+      _ = services.localCachingClient.setExcluded(studyMaterials: &studyMaterials,
+                                                  shouldExclude: exclude)
+      if exclude {
+        showExcludedUndoBanner(subject: subject, item: item)
+      } else {
+        dismissUndoBanner()
+      }
+    }
+    model.add(item)
+
+    return sectionIndexPath
+  }
+
+  // The view the undo banner is shown over: the screen this table is in, so it sits above the
+  // table rather than scrolling with it.
+  private var undoBannerHost: UIView { superview ?? self }
+
+  private func showExcludedUndoBanner(subject: TKMSubject, item: SwitchModelItem) {
+    UndoBanner.show(in: undoBannerHost, message: "\(subject.japanese) excluded") {
+      [weak self, weak item] in
+      guard let self = self else { return }
+      let client = self.services.localCachingClient!
+      if self.studyMaterials.subjectID == subject.id {
+        _ = client.setExcluded(studyMaterials: &self.studyMaterials, shouldExclude: false)
+      } else if var studyMaterials = client.getStudyMaterial(subjectId: subject.id) {
+        // This view has since moved on to another subject.
+        _ = client.setExcluded(studyMaterials: &studyMaterials, shouldExclude: false)
+      }
+      guard let item = item else { return }
+      item.isOn = false
+      for case let cell as SwitchModelCell in self.visibleCells where cell.$switchItem === item {
+        cell.switchView.setOn(false, animated: true)
+      }
+    }
+  }
+
+  private func dismissUndoBanner() {
+    for case let banner as UndoBanner in undoBannerHost.subviews {
+      banner.dismiss(animated: true)
     }
   }
 
   private func addMeanings(_ subject: TKMSubject,
                            studyMaterials: TKMStudyMaterials?,
-                           toModel model: MutableTableModel) {
+                           toModel model: MutableTableModel) -> IndexPath? {
     if subject.meanings.isEmpty {
-      return
+      return nil
     }
     let text = renderMeanings(subject: subject, studyMaterials: studyMaterials)
       .string(withFontSize: kFontSize)
     let item = AttributedModelItem(text: text)
 
-    model.add(section: "Meaning")
-    model.add(item)
+    let sectionIndexPath = model.add(section: "Meaning")
+    let itemIndexPath = model.add(item)
+
+    item.rightButtonImage = Asset.baselineEditBlack24pt.image
+    item.rightButtonCallback = { [unowned self, unowned model, unowned item] cell in
+      self.performBatchUpdates { [unowned self, unowned model, unowned item] in
+        self.editMeaningSynonyms(item: item, itemIndexPath: itemIndexPath, cell: cell,
+                                 subject: subject,
+                                 studyMaterials: studyMaterials, toModel: model)
+      }
+    }
+
+    return sectionIndexPath
+  }
+
+  private func editMeaningSynonyms(item: AttributedModelItem, itemIndexPath: IndexPath,
+                                   cell: AttributedModelCell,
+                                   subject: TKMSubject,
+                                   studyMaterials: TKMStudyMaterials?,
+                                   toModel model: MutableTableModel) {
+    // Remove the synonyms from the text.
+    item.rightButtonImage = nil
+    item.text = renderMeanings(subject: subject, studyMaterials: nil)
+      .string(withFontSize: kFontSize)
+    cell.update()
+    reloadRows(at: [itemIndexPath], with: .fade)
+
+    // Add rows for each of the synonyms.
+    if let studyMaterials = studyMaterials {
+      for synonym in studyMaterials.meaningSynonyms {
+        let synonymItem = EditableTextModelItem(text: NSAttributedString(string: synonym),
+                                                placeholderText: "",
+                                                rightButtonImage: Asset.baselineCancelBlack24pt
+                                                  .image,
+                                                font: UIFont.systemFont(ofSize: kFontSize))
+        let indexPath = model.add(synonymItem, toSection: itemIndexPath.section)
+        synonymItem.rightButtonCallback = { [unowned self] _ in
+          self.tableModel?.setIndexPath(indexPath, hidden: true)
+        }
+      }
+    }
+
+    // Add an empty row for a new synonym.
+    addNewSynonymItem(model: model, itemIndexPath: itemIndexPath)
+
+    // We're editing the synonyms. Save the section index so we can get all the edited items later.
+    synonymSection = itemIndexPath.section
+    studyMaterialsChanged = true
+  }
+
+  private func addNewSynonymItem(model: MutableTableModel, itemIndexPath: IndexPath) {
+    let item = EditableTextModelItem(text: NSAttributedString(),
+                                     placeholderText: "Add synonym...",
+                                     rightButtonImage: nil,
+                                     font: UIFont.systemFont(ofSize: kFontSize))
+    item.becomeFirstResponderImmediately = false
+    item.textChangedCallback = { [weak self] _ in
+      self?.addNewSynonymItem(model: model, itemIndexPath: itemIndexPath)
+      item.textChangedCallback = nil
+    }
+    model.add(item, toSection: itemIndexPath.section)
   }
 
   private func addReadings(_ subject: TKMSubject,
                            studyMaterials _: TKMStudyMaterials?,
-                           toModel model: MutableTableModel) {
+                           toModel model: MutableTableModel) -> IndexPath {
     let primaryOnly = subject.hasKanji && !Settings.showAllReadings
 
     // Use the readings if there are any, otherwise, for kana-only vocabs, use the Japanese.
@@ -175,8 +329,9 @@ class SubjectDetailsView: UITableView, SubjectChipDelegate {
     }
 
     readingItem = item
-    model.add(section: "Reading")
+    let indexPath = model.add(section: "Reading")
     model.add(item)
+    return indexPath
   }
 
   private func addComponents(_ subject: TKMSubject,
@@ -186,6 +341,7 @@ class SubjectDetailsView: UITableView, SubjectChipDelegate {
       return
     }
     let item = SubjectCollectionModelItem(subjects: subject.componentSubjectIds,
+                                          fontSize: kFontSize,
                                           localCachingClient: services.localCachingClient,
                                           delegate: self)
 
@@ -195,23 +351,43 @@ class SubjectDetailsView: UITableView, SubjectChipDelegate {
 
   private func addSimilarKanji(_ subject: TKMSubject, toModel model: MutableTableModel) {
     let currentLevel = services.localCachingClient!.getUserInfo()!.level
-    var addedSection = false
+    var encounteredIds = [Int64]()
+    var modelItems = [SubjectModelItem]()
+    for kanjiId in subject.kanji.visuallySimilarKanjiIds {
+      guard let subject = services.localCachingClient.getSubject(id: kanjiId) else {
+        continue
+      }
+      if encounteredIds.contains(subject.id) ||
+        (!Settings.showSimilarKanjiAboveLevel && subject.level > currentLevel) {
+        continue
+      }
+      encounteredIds.append(subject.id)
+      modelItems.append(subjectTile(subject))
+    }
     for similar in subject.kanji.visuallySimilarKanji {
       guard let subject = services.localCachingClient.getSubject(japanese: String(similar),
                                                                  type: .kanji) else {
         continue
       }
-      if subject.level > currentLevel {
+      if encounteredIds.contains(subject.id) ||
+        (!Settings.showSimilarKanjiAboveLevel && subject.level > currentLevel) {
         continue
       }
-      if !addedSection {
-        model.add(section: "Visually Similar Kanji")
-        addedSection = true
-      }
-
-      let item = SubjectModelItem(subject: subject, delegate: subjectDelegate)
-      model.add(item)
+      encounteredIds.append(subject.id)
+      modelItems.append(subjectTile(subject))
     }
+    if modelItems.count > 0 {
+      model.add(section: "Visually Similar Kanji")
+      for modelItem in modelItems {
+        model.add(modelItem)
+      }
+    }
+  }
+
+  private func subjectTile(_ subject: TKMSubject) -> SubjectModelItem {
+    let item = SubjectModelItem(subject: subject, delegate: subjectDelegate)
+    item.showsTile = true
+    return item
   }
 
   private func addAmalgamationSubjects(_ subject: TKMSubject, toModel model: MutableTableModel) {
@@ -226,13 +402,13 @@ class SubjectDetailsView: UITableView, SubjectChipDelegate {
       return
     }
 
-    subjects.sort { (a, b) -> Bool in
+    subjects.sort { a, b -> Bool in
       a.level < b.level
     }
 
     model.add(section: "Used in")
     for subject in subjects {
-      model.add(SubjectModelItem(subject: subject, delegate: subjectDelegate))
+      model.add(subjectTile(subject))
     }
   }
 
@@ -257,17 +433,19 @@ class SubjectDetailsView: UITableView, SubjectChipDelegate {
     return item
   }
 
-  private func addContextSentences(_ subject: TKMSubject, toModel model: MutableTableModel) {
+  private func addContextSentences(_ subject: TKMSubject,
+                                   toModel model: MutableTableModel) -> IndexPath? {
     if subject.vocabulary.sentences.isEmpty {
-      return
+      return nil
     }
 
-    model.add(section: "Context Sentences")
+    let indexPath = model.add(section: "Context Sentences")
     for sentence in subject.vocabulary.sentences {
       model.add(ContextSentenceModelItem(sentence, highlightSubject: subject,
                                          defaultAttributes: defaultStringAttrs(),
                                          fontSize: kFontSize))
     }
+    return indexPath
   }
 
   private func addPartsOfSpeech(_ vocab: TKMVocabulary, toModel model: MutableTableModel) {
@@ -282,10 +460,39 @@ class SubjectDetailsView: UITableView, SubjectChipDelegate {
     model.add(item)
   }
 
+  private func addWordFrequency(_ subject: TKMSubject, toModel model: MutableTableModel) {
+    guard let frequency = WordFrequency.forSubject(id: subject.id) else {
+      return
+    }
+
+    model.add(section: "Frequency")
+    let item = BasicModelItem(style: .value1,
+                              title: frequency.isCommon ? "Common word" : "Word frequency",
+                              subtitle: frequency.rankBand)
+    item.titleFont = UIFont.systemFont(ofSize: kFontSize)
+    item.subtitleFont = UIFont.systemFont(ofSize: kFontSize)
+    model.add(item)
+  }
+
   static var showAllFieldsCount = 0
 
   @objc func showAllFields() {
-    update(withSubject: subject, studyMaterials: studyMaterials, assignment: assignment, task: nil)
+    if hiddenIndexPaths.isEmpty {
+      return
+    }
+
+    // Deletes need to happen before insertions.
+    performBatchUpdates {
+      // Hide the show all button.
+      if let showAllButton = showAllButton {
+        tableModel?.setIndexPath(showAllButton, hidden: true)
+      }
+
+      // Show all the hidden rows.
+      for indexPath in hiddenIndexPaths {
+        tableModel?.setIndexPath(indexPath, hidden: false)
+      }
+    }
 
     // If the user keeps pressing the button, prompt them once to enable the showFullAnswer setting.
     if !Settings.seenFullAnswerPrompt {
@@ -309,12 +516,13 @@ class SubjectDetailsView: UITableView, SubjectChipDelegate {
 
   private func addExplanation(model: MutableTableModel, title: String, text: String,
                               hint: String? = nil, note: String? = nil,
-                              noteChangedCallback: ((_ text: String) -> Void)? = nil) {
+                              noteChangedCallback: ((_ text: String) -> Void)? = nil)
+    -> IndexPath? {
     if text.isEmpty {
-      return
+      return nil
     }
     let hasNote = !(note ?? "").isEmpty
-    model.add(section: title)
+    let indexPath = model.add(section: title)
     let explanationItem = addFormattedText(text, isHint: false,
                                            toModel: model)
     // Add the hint if present.
@@ -324,11 +532,34 @@ class SubjectDetailsView: UITableView, SubjectChipDelegate {
 
     if hasNote, let note = note {
       // If there is a note, add it with its own edit button.
-      let attributedNote = NSAttributedString(string: note, attributes: defaultStringAttrs())
-      let noteItem = EditableTextModelItem(text: attributedNote,
+      // Convert web-style <mark> tags to API-style tags first
+      let convertedNote = convertWebMarkTagsToAPITags(note)
+      let parsedNote = parseFormattedText(convertedNote)
+      let formattedNote = render(formattedText: parsedNote,
+                                 standardAttributes: defaultStringAttrs())
+        .replaceFontSize(kFontSize)
+
+      let noteItem = EditableTextModelItem(text: formattedNote,
                                            placeholderText: "Add a note",
-                                           rightButtonImage: UIImage(named: "baseline_edit_black_24pt"),
+                                           rightButtonImage: Asset.baselineEditBlack24pt.image,
                                            font: UIFont.systemFont(ofSize: kFontSize))
+
+      // When editing starts, show the original HTML
+      noteItem.rightButtonCallback = { [weak noteItem] cell in
+        if let editableCell = cell as? EditableTextModelCell {
+          // Update the model so the cell stays in edit mode if it's reused after scrolling.
+          noteItem?.rightButtonImage = nil
+          noteItem?.text = NSAttributedString(string: note)
+          // Show original HTML when editing
+          editableCell.textView.text = note
+          // Remove the right button
+          cell.removeRightButton()
+          // Make it editable
+          editableCell.textView.isEditable = true
+          editableCell.textView.becomeFirstResponder()
+        }
+      }
+
       noteItem.textChangedCallback = noteChangedCallback
       model.add(noteItem)
     } else if noteChangedCallback != nil {
@@ -340,36 +571,88 @@ class SubjectDetailsView: UITableView, SubjectChipDelegate {
                                            font: UIFont.systemFont(ofSize: kFontSize))
       let noteIndex = model.add(noteItem, hidden: true)
 
-      explanationItem?.rightButtonImage = UIImage(named: "baseline_note_add_black_24pt")
-      explanationItem?.rightButtonCallback = { [weak self] (cell: AttributedModelCell) in
+      explanationItem?.rightButtonImage = Asset.baselineNoteAddBlack24pt.image
+      explanationItem?.rightButtonCallback = { [unowned self] (cell: AttributedModelCell) in
         cell.removeRightButton()
         // Show the note item.
-        self?.tableModel?.setIndexPath(noteIndex, hidden: false)
+        self.tableModel?.setIndexPath(noteIndex, hidden: false)
       }
       noteItem.textChangedCallback = noteChangedCallback
+    }
+    return indexPath
+  }
+
+  private func addShowAllButton(hiddenIndexPaths: [IndexPath?],
+                                model: MutableTableModel) {
+    self.hiddenIndexPaths = hiddenIndexPaths.filter {
+      $0 != nil
+    } as! [IndexPath]
+
+    if self.hiddenIndexPaths.isEmpty {
+      return
+    }
+
+    for indexPath in self.hiddenIndexPaths {
+      model.setIndexPath(indexPath, hidden: true)
+    }
+
+    showAllButton = model.addSection()
+    model.add(PillModelItem(text: "Show all information",
+                            fontSize: kFontSize) { [weak self] in
+        self?.showAllFields()
+      })
+  }
+
+  private func addArtwork(_ subject: TKMSubject, _ model: MutableTableModel) {
+    // Add the Artwork section.
+    if #available(iOS 15.0, *), Settings.showArtwork,
+       services.reachability.isReachable(),
+       ArtworkManager.contains(subjectID: subject.id) {
+      model.add(section: "Artwork by @AmandaBear")
+      model.add(ArtworkModelItem(subjectID: subject.id))
+    }
+  }
+
+  private func addRadicalMnemonicSvg(_ subject: TKMSubject, _ model: MutableTableModel) {
+    // Add the Radical Mnemonic section.
+    if Settings.showRadicalMnemonic,
+       services.reachability.isReachable() ||
+       RadicalMnemonicImageCache.hasCachedImageForSubjectId(subject.id),
+       ArtworkManager.containsRadical(subjectID: subject.id) {
+      model.add(section: "Radical mnemonic artwork by WaniKani")
+      model.add(RadicalMnemonicModelItem(subjectId: subject.id))
     }
   }
 
   public func update(withSubject subject: TKMSubject, studyMaterials: TKMStudyMaterials?,
-                     assignment: TKMAssignment?, task: ReviewItem?) {
+                     assignment: TKMAssignment?, task: ReviewItem?,
+                     alwaysShowLevel: Bool = false) {
+    if FeatureFlags.dumpSubjectTextproto {
+      print(subject)
+    }
+
     let model = MutableTableModel(tableView: self), isReview = task != nil
+    model.useSectionHeaderHeightFromView = true
+
     readingItem = nil
     studyMaterialsChanged = false
-    self.subject = subject
-    self.studyMaterials = studyMaterials
-    if self.studyMaterials == nil {
+    if studyMaterials != nil {
+      self.studyMaterials = studyMaterials
+    } else {
       self.studyMaterials = TKMStudyMaterials()
       self.studyMaterials.subjectID = subject.id
     }
-    self.assignment = assignment
-    self.task = task
 
-    let setMeaningNote = { [weak self] (_ text: String) in
-      self?.studyMaterials?.meaningNote = text
-      self?.studyMaterialsChanged = true
+    let setMeaningNote = { [unowned self] (_ text: String) in
+      if self.studyMaterials != nil {
+        self.studyMaterials!.meaningNote = services.localCachingClient
+          .makeMeaningNote(studyMaterials: self.studyMaterials!,
+                           note: text)
+      }
+      self.studyMaterialsChanged = true
     }
     let setReadingNote = { [weak self] (_ text: String) in
-      self?.studyMaterials?.readingNote = text
+      self?.studyMaterials.readingNote = text
       self?.studyMaterialsChanged = true
     }
 
@@ -377,87 +660,117 @@ class SubjectDetailsView: UITableView, SubjectChipDelegate {
     let readingAttempted = task?.answeredReading == true || task?.answer.readingWrong == true
     let meaningShown = !isReview || meaningAttempted
     let readingShown = !isReview || readingAttempted
-    let showAllItem = PillModelItem(text: "Show all information",
-                                    fontSize: kFontSize) { [weak self] in
-      self?.showAllFields()
+    let optionsShown = !isReview && subject.subjectType == .vocabulary && Settings
+      .allowExcludeItems
+
+    var meaningNote = ""
+    if studyMaterials != nil {
+      meaningNote = services.localCachingClient
+        .getMeaningNoteDisplay(studyMaterials: studyMaterials!)
     }
 
     if subject.hasRadical {
-      if meaningShown {
-        addMeanings(subject, studyMaterials: studyMaterials, toModel: model)
+      let meanings = addMeanings(subject, studyMaterials: studyMaterials, toModel: model)
 
-        addExplanation(model: model, title: "Mnemonic", text: subject.radical.mnemonic,
-                       note: studyMaterials?.meaningNote, noteChangedCallback: setMeaningNote)
+      let mnemonic = addExplanation(model: model, title: "Mnemonic", text: subject.radical.mnemonic,
+                                    note: meaningNote,
+                                    noteChangedCallback: setMeaningNote)
 
-        if Settings.showOldMnemonic, !subject.radical.deprecatedMnemonic.isEmpty {
-          addExplanation(model: model, title: "Old Mnemonic",
-                         text: subject.radical.deprecatedMnemonic)
-        }
-      } else {
-        model.add(showAllItem)
+      var oldMnemonic: IndexPath?
+      if Settings.showOldMnemonic, !subject.radical.deprecatedMnemonic.isEmpty {
+        oldMnemonic = addExplanation(model: model, title: "Old Mnemonic",
+                                     text: subject.radical.deprecatedMnemonic)
       }
+
+      if !meaningShown {
+        addShowAllButton(hiddenIndexPaths: [meanings, mnemonic, oldMnemonic], model: model)
+      }
+      addRadicalMnemonicSvg(subject, model)
+      addArtwork(subject, model)
       addAmalgamationSubjects(subject, toModel: model)
     }
+
     if subject.hasKanji {
-      if meaningShown {
-        addMeanings(subject, studyMaterials: studyMaterials, toModel: model)
-      }
-      if readingShown {
-        addReadings(subject, studyMaterials: studyMaterials, toModel: model)
-      }
+      let meanings = addMeanings(subject, studyMaterials: studyMaterials, toModel: model)
+      let readings = addReadings(subject, studyMaterials: studyMaterials, toModel: model)
+
       addComponents(subject, title: "Radicals", toModel: model)
 
-      if meaningShown {
-        addExplanation(model: model, title: "Meaning Explanation",
-                       text: subject.kanji.meaningMnemonic, hint: subject.kanji.meaningHint,
-                       note: studyMaterials?.meaningNote, noteChangedCallback: setMeaningNote)
+      let meaningExplanation = addExplanation(model: model, title: "Meaning Explanation",
+                                              text: subject.kanji.meaningMnemonic,
+                                              hint: subject.kanji.meaningHint,
+                                              note: meaningNote,
+                                              noteChangedCallback: setMeaningNote)
+      let readingExplanation = addExplanation(model: model, title: "Reading Explanation",
+                                              text: subject.kanji.readingMnemonic,
+                                              hint: subject.kanji.readingHint,
+                                              note: studyMaterials?.readingNote,
+                                              noteChangedCallback: setReadingNote)
+
+      if !meaningShown, !readingShown {
+        addShowAllButton(hiddenIndexPaths: [meanings, readings, meaningExplanation,
+                                            readingExplanation],
+                         model: model)
+      } else if !meaningShown {
+        // Reading explanations often contain the meaning, so hide it as well.
+        addShowAllButton(hiddenIndexPaths: [meanings, meaningExplanation, readingExplanation],
+                         model: model)
+      } else if !readingShown {
+        addShowAllButton(hiddenIndexPaths: [readings, readingExplanation], model: model)
       }
-      if meaningShown, readingShown {
-        addExplanation(model: model, title: "Reading Explanation",
-                       text: subject.kanji.readingMnemonic, hint: subject.kanji.readingHint,
-                       note: studyMaterials?.readingNote, noteChangedCallback: setReadingNote)
-      }
-      if !meaningShown || !readingShown {
-        model.add(showAllItem)
-      }
+
+      addArtwork(subject, model)
       addSimilarKanji(subject, toModel: model)
       addAmalgamationSubjects(subject, toModel: model)
     }
+
     if subject.hasVocabulary {
-      if meaningShown {
-        addMeanings(subject, studyMaterials: studyMaterials, toModel: model)
-      }
-      if readingShown {
-        addReadings(subject, studyMaterials: studyMaterials, toModel: model)
-      }
+      let meanings = addMeanings(subject, studyMaterials: studyMaterials, toModel: model)
+      let readings = addReadings(subject, studyMaterials: studyMaterials, toModel: model)
+
       addComponents(subject, title: "Kanji", toModel: model)
 
-      if meaningShown {
-        addExplanation(model: model, title: "Meaning Explanation",
-                       text: subject.vocabulary.meaningExplanation,
-                       note: studyMaterials?.meaningNote, noteChangedCallback: setMeaningNote)
+      let meaningExplanation = addExplanation(model: model, title: "Meaning Explanation",
+                                              text: subject.vocabulary.meaningExplanation,
+                                              note: meaningNote,
+                                              noteChangedCallback: setMeaningNote)
+      let readingExplanation = addExplanation(model: model, title: "Reading Explanation",
+                                              text: subject.vocabulary.readingExplanation,
+                                              note: studyMaterials?.readingNote,
+                                              noteChangedCallback: setReadingNote)
+
+      if !meaningShown, !readingShown {
+        addShowAllButton(hiddenIndexPaths: [meanings, readings, meaningExplanation,
+                                            readingExplanation],
+                         model: model)
+      } else if !meaningShown {
+        // Reading explanations often contain the meaning, so hide it as well.
+        addShowAllButton(hiddenIndexPaths: [meanings, meaningExplanation, readingExplanation],
+                         model: model)
+      } else if !readingShown {
+        addShowAllButton(hiddenIndexPaths: [readings, readingExplanation], model: model)
       }
-      // Reading explanations often contain the meaning, so require it as well
-      if meaningShown, readingShown {
-        addExplanation(model: model, title: "Reading Explanation",
-                       text: subject.vocabulary.readingExplanation,
-                       note: studyMaterials?.readingNote, noteChangedCallback: setReadingNote)
+
+      // Add context sentences after the Show All button, since they're quite big.
+      let contextSentences = addContextSentences(subject, toModel: model)
+      if !meaningShown, let contextSentences = contextSentences {
+        model.setIndexPath(contextSentences, hidden: true)
+        hiddenIndexPaths.append(contextSentences)
       }
-      if !meaningShown || !readingShown {
-        model.add(showAllItem)
-      }
+
       addPartsOfSpeech(subject.vocabulary, toModel: model)
-      if meaningShown {
-        addContextSentences(subject, toModel: model)
-      }
+      addWordFrequency(subject, toModel: model)
     }
 
     // Your progress, SRS level, next review, first started, reached guru
-    if let subjectAssignment = assignment, Settings.showStatsSection {
+    let statsShown = assignment != nil && Settings.showStatsSection
+    if statsShown || alwaysShowLevel {
       model.add(section: "Stats")
       model.add(BasicModelItem(style: .value1, title: "WaniKani Level",
-                               subtitle: String(subjectAssignment.level)))
+                               subtitle: String(subject.level)))
+    }
 
+    if let subjectAssignment = assignment, statsShown {
       if subjectAssignment.hasStartedAt {
         if subjectAssignment.hasSrsStageNumber {
           model.add(BasicModelItem(style: .value1, title: "SRS Stage",
@@ -484,6 +797,17 @@ class SubjectDetailsView: UITableView, SubjectChipDelegate {
       }
 
       // TODO: When possible in the API, add a resurrect button.
+    }
+
+    if optionsShown {
+      _ = addOptions(subject, studyMaterials: studyMaterials, toModel: model)
+    }
+
+    if FeatureFlags.showSubjectDeveloperOptions {
+      model.add(section: "Developer options")
+      model.add(BasicModelItem(style: .default, title: "Open practice review") { [unowned self] in
+        self.subjectDelegate.openPracticeReview(subject)
+      })
     }
 
     tableModel = model
@@ -515,5 +839,57 @@ class SubjectDetailsView: UITableView, SubjectChipDelegate {
     if let subject = chip.subject {
       subjectDelegate.didTapSubject(subject)
     }
+  }
+
+  /// Converts web-style <mark> tags to API-style tags
+  /// <mark title="Reading" class="reading-highlight">text</mark> → <reading>text</reading>
+  /// <mark title="Kanji" class="kanji-highlight">text</mark> → <kanji>text</kanji>
+  /// <mark title="Radical" class="radical-highlight">text</mark> → <radical>text</radical>
+  /// <mark title="Vocabulary" class="vocabulary-highlight">text</mark> →
+  /// <vocabulary>text</vocabulary>
+  private func convertWebMarkTagsToAPITags(_ text: String) -> String {
+    var result = text
+
+    // Pattern to match <mark title="..." class="...">text</mark>
+    let pattern = #"<mark\s+title="([^"]+)"[^>]*>([^<]+)</mark>"#
+
+    guard let regex = try? NSRegularExpression(pattern: pattern, options: .caseInsensitive) else {
+      return result
+    }
+
+    let range = NSRange(result.startIndex..., in: result)
+    let matches = regex.matches(in: result, options: [], range: range)
+
+    // Process in reverse order to not affect indices
+    for match in matches.reversed() {
+      guard let titleRange = Range(match.range(at: 1), in: result),
+            let contentRange = Range(match.range(at: 2), in: result),
+            let fullRange = Range(match.range, in: result) else {
+        continue
+      }
+
+      let title = String(result[titleRange])
+      let content = String(result[contentRange])
+
+      // Map title to tag name
+      let tagName: String
+      switch title.lowercased() {
+      case "reading":
+        tagName = "reading"
+      case "kanji":
+        tagName = "kanji"
+      case "radical":
+        tagName = "radical"
+      case "vocabulary":
+        tagName = "vocabulary"
+      default:
+        tagName = "b" // fallback to bold for unknown types
+      }
+
+      let replacement = "<\(tagName)>\(content)</\(tagName)>"
+      result.replaceSubrange(fullRange, with: replacement)
+    }
+
+    return result
   }
 }

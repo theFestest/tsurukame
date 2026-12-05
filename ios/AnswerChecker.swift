@@ -1,4 +1,4 @@
-// Copyright 2022 David Sansome
+// Copyright David Sansome
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -16,11 +16,13 @@ import Foundation
 import WaniKaniAPI
 
 class AnswerChecker: NSObject {
-  enum AnswerCheckerResult: Int {
+  enum AnswerCheckerResult: Equatable {
     case Precise
     case Imprecise
     case OtherKanjiReading
-    case ContainsInvalidCharacters
+    case MismatchingOkurigana([NSRange])
+    case ContainsInvalidCharacters([NSRange])
+    case IsReadingButWantMeaning
     case Incorrect
   }
 
@@ -44,12 +46,40 @@ class AnswerChecker: NSObject {
     s.rangeOfCharacter(from: kAsciiCharacterSet) != nil
   }
 
-  private class func isKana(_ s: String) -> Bool {
-    s.rangeOfCharacter(from: kAllKanaCharacterSet.inverted) == nil
+  private class func findNonKanaRanges(_ s: String) -> [NSRange] {
+    findCharacterRanges(in: s, from: kAllKanaCharacterSet.inverted)
   }
 
-  private class func isJapanese(_ s: String) -> Bool {
-    s.rangeOfCharacter(from: kJapaneseCharacterSet.inverted) == nil
+  private class func findJapaneseRanges(_ s: String) -> [NSRange] {
+    findCharacterRanges(in: s, from: kJapaneseCharacterSet)
+  }
+
+  private class func findCharacterRanges(in s: String, from: CharacterSet) -> [NSRange] {
+    var ret = [NSRange]()
+
+    var start: Int?
+    var length = 0
+
+    for (index, c) in s.unicodeScalars.enumerated() {
+      if from.contains(c) {
+        if start == nil {
+          start = index
+        }
+        length += 1
+      } else {
+        if start != nil {
+          ret.append(NSMakeRange(start!, length))
+          start = nil
+          length = 0
+        }
+      }
+    }
+
+    if let start = start {
+      ret.append(NSMakeRange(start, length))
+    }
+
+    return ret
   }
 
   private class func distanceTolerance(_ answer: String) -> Int {
@@ -65,32 +95,47 @@ class AnswerChecker: NSObject {
     return Int(2 + 1 * floor(Double(answer.count) / 7))
   }
 
-  private class func mismatchingOkurigana(answer: String, japanese: String) -> Bool {
+  private class func mismatchingOkurigana(answer: String, japanese: String) -> [NSRange] {
     if answer.unicodeScalars.count < japanese.unicodeScalars.count {
-      return false
+      return []
     }
 
-    for (japaneseChar, answerChar) in zip(japanese.unicodeScalars,
-                                          answer.unicodeScalars) {
+    var ret = [NSRange]()
+
+    if let prefixRange = mismatchingOkurigana(answer: answer.unicodeScalars,
+                                              japanese: japanese.unicodeScalars) {
+      ret.append(prefixRange)
+    }
+
+    if let suffixRange = mismatchingOkurigana(answer: answer.unicodeScalars.reversed(),
+                                              japanese: japanese.unicodeScalars.reversed()) {
+      // Reverse the range again to match the original string.
+      ret.append(NSMakeRange(answer.count - suffixRange.lowerBound - suffixRange.length,
+                             suffixRange.length))
+    }
+
+    return ret
+  }
+
+  private class func mismatchingOkurigana<T: Collection<Unicode.Scalar>>(answer: T,
+                                                                         japanese: T) -> NSRange? {
+    var mismatchingRangeBegin: Int?
+    var mismatchingRangeEnd: Int?
+
+    for (index, (japaneseChar, answerChar)) in zip(japanese, answer).enumerated() {
       if !kHiraganaCharacterSet.contains(japaneseChar) {
         break
       }
       if japaneseChar != answerChar {
-        return true
+        mismatchingRangeBegin = min(index, mismatchingRangeBegin ?? index)
+        mismatchingRangeEnd = max(index, mismatchingRangeEnd ?? index)
       }
     }
 
-    for (japaneseChar, answerChar) in zip(japanese.unicodeScalars.reversed(),
-                                          answer.unicodeScalars.reversed()) {
-      if !kHiraganaCharacterSet.contains(japaneseChar) {
-        break
-      }
-      if japaneseChar != answerChar {
-        return true
-      }
+    if let begin = mismatchingRangeBegin, let end = mismatchingRangeEnd {
+      return NSMakeRange(begin, end - begin + 1)
     }
-
-    return false
+    return nil
   }
 
   public class func convertKatakanaToHiragana(_ text: String) -> String {
@@ -134,12 +179,19 @@ class AnswerChecker: NSObject {
     case .reading:
       let hiraganaText = convertKatakanaToHiragana(answer)
 
-      if !isKana(answer) {
-        return .ContainsInvalidCharacters
+      let nonKanaRanges = findNonKanaRanges(answer)
+      if !nonKanaRanges.isEmpty {
+        return .ContainsInvalidCharacters(nonKanaRanges)
       }
 
       for reading in subject.primaryReadings {
         if reading.reading == hiraganaText {
+          return .Precise
+        }
+
+        // Some katakana kanji subjects like ページ only have one primary katakana reading.
+        let hiraganaReading = convertKatakanaToHiragana(reading.reading)
+        if hiraganaReading == hiraganaText {
           return .Precise
         }
       }
@@ -161,13 +213,18 @@ class AnswerChecker: NSObject {
           }
         }
       }
-      if subject.hasVocabulary, mismatchingOkurigana(answer: answer, japanese: subject.japanese) {
-        return .OtherKanjiReading
+      if subject.hasVocabulary {
+        let ranges = mismatchingOkurigana(answer: answer,
+                                          japanese: subject.japanese)
+        if !ranges.isEmpty {
+          return .MismatchingOkurigana(ranges)
+        }
       }
 
     case .meaning:
-      if isJapanese(answer) {
-        return .ContainsInvalidCharacters
+      let japaneseRanges = findJapaneseRanges(answer)
+      if !japaneseRanges.isEmpty {
+        return .ContainsInvalidCharacters(japaneseRanges)
       }
 
       // Check blacklisted meanings first.  If the answer matches one exactly, it's incorrect.
@@ -191,11 +248,14 @@ class AnswerChecker: NSObject {
         }
       }
 
+      // Check if the answer matches a meaning exactly.
       for meaning in meaningTexts {
         if normalizedString(meaning, taskType: taskType) == answer {
           return .Precise
         }
       }
+
+      // Check if the answer *almost* matches a meaning.
       for meaning in meaningTexts {
         let meaningText = normalizedString(meaning, taskType: taskType)
         let distance = meaningText.levenshteinDistance(to: answer)
@@ -203,6 +263,18 @@ class AnswerChecker: NSObject {
         if Int(distance) <= tolerance {
           return .Imprecise
         }
+      }
+
+      // Check if the answer would match one of the readings if converted to hiragana.
+      let kanaText = TKMConvertKanaText(answer, nil)
+      switch checkAnswer(kanaText, subject: subject, studyMaterials: studyMaterials,
+                         taskType: .reading, localCachingClient: localCachingClient) {
+      case .Precise, .Imprecise:
+        return .IsReadingButWantMeaning
+      case .OtherKanjiReading:
+        return .OtherKanjiReading
+      default:
+        break
       }
     }
 

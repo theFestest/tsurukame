@@ -1,4 +1,4 @@
-// Copyright 2023 David Sansome
+// Copyright David Sansome
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -15,16 +15,17 @@
 import Foundation
 import WaniKaniAPI
 
-typealias SettingEnum = RawRepresentable & Codable & CaseIterable & CustomStringConvertible
+typealias SettingEnum = CaseIterable & Codable & CustomStringConvertible & RawRepresentable
 
 @objc enum ReviewOrder: UInt, SettingEnum {
   case random = 1
   case ascendingSRSStage = 2
+  case descendingSRSStage = 7
+  case alternatingSRSStage = 9
   case currentLevelFirst = 3
   case lowestLevelFirst = 4
   case newestAvailableFirst = 5
   case oldestAvailableFirst = 6
-  case descendingSRSStage = 7
   case longestRelativeWait = 8
 
   var description: String {
@@ -37,6 +38,7 @@ typealias SettingEnum = RawRepresentable & Codable & CaseIterable & CustomString
     case .newestAvailableFirst: return "Newest available first"
     case .oldestAvailableFirst: return "Oldest available first"
     case .longestRelativeWait: return "Longest relative wait"
+    case .alternatingSRSStage: return "Alternating SRS stage"
     }
   }
 }
@@ -73,6 +75,34 @@ typealias SettingEnum = RawRepresentable & Codable & CaseIterable & CustomString
     case .system: return "System"
     case .light: return "Light"
     case .dark: return "Dark"
+    }
+  }
+}
+
+@objc enum AnkiModeTaskType: UInt, SettingEnum {
+  case both = 1
+  case readingOnly = 2
+  case meaningOnly = 3
+
+  var description: String {
+    switch self {
+    case .both: return "Both"
+    case .readingOnly: return "Reading only"
+    case .meaningOnly: return "Meaning only"
+    }
+  }
+}
+
+@objc enum SRSLevelIndicatorStyle: UInt, SettingEnum {
+  case none = 1
+  case bubble = 2
+  case dots = 3
+
+  var description: String {
+    switch self {
+    case .none: return "None"
+    case .bubble: return "Bubble"
+    case .dots: return "Dots"
     }
   }
 }
@@ -181,12 +211,15 @@ protocol SettingProtocol {
   @Setting("", #keyPath(userCookie)) static var userCookie: String
   @Setting("", #keyPath(userEmailAddress)) static var userEmailAddress: String
   @Setting("", #keyPath(userApiToken)) static var userApiToken: String
+  @Setting(WaniKaniAPIClient.defaultBaseUrl,
+           #keyPath(apiBaseUrl)) static var apiBaseUrl: String
 
   @EnumSetting(InterfaceStyle.system,
                #keyPath(interfaceStyle)) static var interfaceStyle: InterfaceStyle
 
   @Setting(false, #keyPath(notificationsAllReviews)) static var notificationsAllReviews: Bool
   @Setting(true, #keyPath(notificationsBadging)) static var notificationsBadging: Bool
+  @Setting(false, #keyPath(notificationSounds)) static var notificationSounds: Bool
 
   @Setting(false, #keyPath(prioritizeCurrentLevel)) static var prioritizeCurrentLevel: Bool
   @EnumArraySetting([
@@ -196,13 +229,18 @@ protocol SettingProtocol {
   ], "lessonOrder") static var lessonOrder: [TKMSubject.TypeEnum]
   @Setting(5, #keyPath(lessonBatchSize)) static var lessonBatchSize: Int
   @Setting(true, #keyPath(showStatsSection)) static var showStatsSection: Bool
+  @Setting(false, #keyPath(showArtwork)) static var showArtwork: Bool
+  @Setting(false, #keyPath(showRadicalMnemonic)) static var showRadicalMnemonic: Bool
 
   @EnumSetting(ReviewOrder.random, #keyPath(reviewOrder)) static var reviewOrder: ReviewOrder
   @EnumSetting(SecondaryReviewOrder.unsorted,
                #keyPath(secondaryReviewOrder)) static var secondaryReviewOrder: SecondaryReviewOrder
   @Setting(5, #keyPath(reviewBatchSize)) static var reviewBatchSize: Int
+  @Setting(5, #keyPath(incorrectAnswerReturnDelay)) static var incorrectAnswerReturnDelay: Int
+  @Setting(15, #keyPath(reviewItemsLimit)) static var reviewItemsLimit: Int
   @Setting(Int.max, #keyPath(apprenticeLessonsLimit)) static var apprenticeLessonsLimit: Int
   @Setting(false, #keyPath(groupMeaningReading)) static var groupMeaningReading: Bool
+  @Setting(false, #keyPath(reviewItemsLimitEnabled)) static var reviewItemsLimitEnabled: Bool
   @Setting(true, #keyPath(meaningFirst)) static var meaningFirst: Bool
   @Setting(true, #keyPath(showAnswerImmediately)) static var showAnswerImmediately: Bool
   @Setting(false, #keyPath(showFullAnswer)) static var showFullAnswer: Bool
@@ -210,31 +248,61 @@ protocol SettingProtocol {
   @Setting(1.0, #keyPath(fontSize)) static var fontSize: Float
   @Setting(false, #keyPath(exactMatch)) static var exactMatch: Bool
   @Setting(true, #keyPath(enableCheats)) static var enableCheats: Bool
+  @Setting(false, #keyPath(skipKanjiReadings)) static var skipKanjiReadings: Bool
   @Setting(true, #keyPath(showOldMnemonic)) static var showOldMnemonic: Bool
+  @Setting(true, #keyPath(blurContextSentences)) static var blurContextSentences: Bool
   @Setting(false, #keyPath(useKatakanaForOnyomi)) static var useKatakanaForOnyomi: Bool
-  @Setting(false, #keyPath(showSRSLevelIndicator)) static var showSRSLevelIndicator: Bool
+  @EnumSetting(SRSLevelIndicatorStyle.none,
+               #keyPath(srsLevelIndicatorStyle)) static var srsLevelIndicatorStyle: SRSLevelIndicatorStyle
+  @Setting(false,
+           #keyPath(showMinutesForNextLevelUpReview)) static var showMinutesForNextLevelUpReview: Bool
   @Setting(false, #keyPath(showAllReadings)) static var showAllReadings: Bool
+  @Setting(true, #keyPath(showReviewAccuracy)) static var showReviewAccuracy: Bool
+  @Setting(false, #keyPath(reviewLiveActivity)) static var reviewLiveActivity: Bool
   @Setting(false, #keyPath(autoSwitchKeyboard)) static var autoSwitchKeyboard: Bool
   @Setting(false, #keyPath(allowSkippingReviews)) static var allowSkippingReviews: Bool
   @Setting(true, #keyPath(minimizeReviewPenalty)) static var minimizeReviewPenalty: Bool
   @Setting(false, #keyPath(ankiMode)) static var ankiMode: Bool
+  @EnumSetting(AnkiModeTaskType.both,
+               #keyPath(ankiModeTaskType)) static var ankiModeTaskType: AnkiModeTaskType
+  @Setting(false,
+           #keyPath(ankiModeCombineReadingMeaning)) static var ankiModeCombineReadingMeaning: Bool
   @Setting(true, #keyPath(showPreviousLevelGraph)) static var showPreviousLevelGraph: Bool
+  @Setting(false, #keyPath(expandLevelGraphs)) static var expandLevelGraphs: Bool
   @Setting(true, #keyPath(showKanaOnlyVocab)) static var showKanaOnlyVocab: Bool
+  @Setting(false,
+           #keyPath(showSimilarKanjiAboveLevel)) static var showSimilarKanjiAboveLevel: Bool
+
+  @Setting(1.0, #keyPath(leechThreshold)) static var leechThreshold: Float
 
   @Setting(false, #keyPath(seenFullAnswerPrompt)) static var seenFullAnswerPrompt: Bool
 
   @Setting(false, #keyPath(playAudioAutomatically)) static var playAudioAutomatically: Bool
+  @Setting(false, #keyPath(interruptBackgroundAudio)) static var interruptBackgroundAudio: Bool
   @Setting(false, #keyPath(offlineAudio)) static var offlineAudio: Bool
   @Setting(false, #keyPath(offlineAudioCellular)) static var offlineAudioCellular: Bool
   @Setting([], #keyPath(offlineAudioVoiceActors)) static var offlineAudioVoiceActors: Set<Int64>
 
-  // Deprecated - remove after 1.24.
-  @Setting([], #keyPath(installedAudioPackages)) static var installedAudioPackages: Set<String>
+  @Setting("", #keyPath(gravatarCustomEmail)) static var gravatarCustomEmail: String
 
   @Setting(true, #keyPath(animateParticleExplosion)) static var animateParticleExplosion: Bool
   @Setting(true, #keyPath(animateLevelUpPopup)) static var animateLevelUpPopup: Bool
   @Setting(true, #keyPath(animatePlusOne)) static var animatePlusOne: Bool
+  @Setting(true, #keyPath(showWavesBackground)) static var showWavesBackground: Bool
 
   @Setting(true,
            #keyPath(subjectCatalogueViewShowAnswers)) static var subjectCatalogueViewShowAnswers: Bool
+  @Setting(true, #keyPath(allowExcludeItems)) static var allowExcludeItems: Bool
+
+  // Converts settings stored by older versions of the app to their new form.
+  static func migrate() {
+    // The SRS level indicator used to be an on/off switch.
+    let legacyKey = "showSRSLevelIndicator"
+    if UserDefaults.standard.object(forKey: legacyKey) != nil {
+      if getArchiveData(false, key: legacyKey) {
+        srsLevelIndicatorStyle = .bubble
+      }
+      UserDefaults.standard.removeObject(forKey: legacyKey)
+    }
+  }
 }

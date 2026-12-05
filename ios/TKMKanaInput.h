@@ -1,4 +1,4 @@
-// Copyright 2018 David Sansome
+// Copyright David Sansome
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -16,7 +16,7 @@
 
 NS_ASSUME_NONNULL_BEGIN
 
-extern NSString *TKMConvertKanaText(NSString *text);
+extern NSString *TKMConvertKanaText(NSString *text, bool *__nullable convertedAllCharacters);
 
 typedef NS_ENUM(NSInteger, TKMAlphabet) {
   kTKMAlphabetHiragana,

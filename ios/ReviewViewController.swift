@@ -1,4 +1,4 @@
-// Copyright 2023 David Sansome
+// Copyright David Sansome
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -19,22 +19,30 @@ private let kDefaultAnimationDuration: TimeInterval = 0.25
 // Undocumented, but it's what the keyboard animations use.
 private let kDefaultAnimationCurve = UIView.AnimationCurve(rawValue: 7)!
 
-private let kPreviousSubjectScale: CGFloat = 0.25
-private let kPreviousSubjectButtonPadding: CGFloat = 6.0
+// The previous subject shrinks into a pill like the Level and SRS stage chips, in its type's
+// colour.
+private let kPreviousSubjectFontSize: CGFloat = 14
+private let kPreviousSubjectHorizontalPadding: CGFloat = 12
+private let kPreviousSubjectVerticalPadding: CGFloat = 4
 private let kPreviousSubjectAnimationDuration: Double = 0.3
+private let kPreviousSubjectArrowSpacing: CGFloat = 5
 
-private let kReadingTextColor = UIColor.white
-private let kMeaningTextColor = UIColor(red: 0.333, green: 0.333, blue: 0.333, alpha: 1.0)
+// Text on the reading strip (paper on ink, or ink on paper in dark mode), and on the meaning strip.
+private let kReadingTextColor = TKMStyle.readingTextColor
+private let kMeaningTextColor = TKMStyle.Color.label
 private let kDefaultButtonTintColor = UIButton().tintColor
 
-// If the keyboard height changes by less than this amount, the question label will stay where it is.
+// If the keyboard height changes by less than this amount, the question label will stay where it
+// is.
 private let kSmallKeyboardHeightChange: CGFloat = 50.0
+private let kChipsBottomMargin: CGFloat = 24.0
 
 enum AnswerResult {
   case Correct
   case Incorrect
   case OverrideAnswerCorrect
   case AskAgainLater
+  case Exclude
 
   var correct: Bool {
     self == .Correct || self == .OverrideAnswerCorrect
@@ -55,11 +63,11 @@ private func copyLabel(_ original: UILabel) -> UILabel {
   return copy
 }
 
-private let kDotColorApprentice = UIColor(red: 0.87, green: 0.00, blue: 0.58, alpha: 1.0)
-private let kDotColorGuru = UIColor(red: 0.53, green: 0.18, blue: 0.62, alpha: 1.0)
-private let kDotColorMaster = UIColor(red: 0.16, green: 0.30, blue: 0.86, alpha: 1.0)
-private let kDotColorEnlightened = UIColor(red: 0.00, green: 0.58, blue: 0.87, alpha: 1.0)
-private let kDotColorBurned = UIColor(red: 0.26, green: 0.26, blue: 0.26, alpha: 1.0)
+private let kDotColorApprentice = TKMStyle.color(forSRSStageCategory: .apprentice)
+private let kDotColorGuru = TKMStyle.color(forSRSStageCategory: .guru)
+private let kDotColorMaster = TKMStyle.color(forSRSStageCategory: .master)
+private let kDotColorEnlightened = TKMStyle.color(forSRSStageCategory: .enlightened)
+private let kDotColorBurned = TKMStyle.color(forSRSStageCategory: .burned)
 
 private func getDots(stage: SRSStage) -> NSAttributedString? {
   var string: NSMutableAttributedString?
@@ -122,22 +130,33 @@ private class AnimationContext {
     fadingLabels.append((original, copy))
   }
 
+  // Call inside the animation block, after laying out the new positions. Each copy is pinned to its
+  // original with constraints rather than moved to where the original is now, so it keeps following
+  // the original if the original moves again during the animation (the keyboard appearing moves
+  // the question label after this is called).
   func animateFadingLabels() {
+    guard let superview = fadingLabels.first?.0.superview else { return }
     for (original, copy) in fadingLabels {
       original.alpha = 1.0
+      copy.translatesAutoresizingMaskIntoConstraints = false
       switch original.textAlignment {
-      case NSTextAlignment.natural:
-        fallthrough
-      case NSTextAlignment.left:
-        copy.center = CGPoint(x: original.frame.minX + copy.frame.size.width / 2,
-                              y: original.frame.minY + copy.frame.size.height / 2)
+      case NSTextAlignment.natural, NSTextAlignment.left:
+        NSLayoutConstraint.activate([
+          copy.leadingAnchor.constraint(equalTo: original.leadingAnchor),
+          copy.topAnchor.constraint(equalTo: original.topAnchor),
+        ])
       default:
-        copy.center = original.center
-        copy.bounds = original.bounds
+        NSLayoutConstraint.activate([
+          copy.centerXAnchor.constraint(equalTo: original.centerXAnchor),
+          copy.centerYAnchor.constraint(equalTo: original.centerYAnchor),
+          copy.widthAnchor.constraint(equalTo: original.widthAnchor),
+          copy.heightAnchor.constraint(equalTo: original.heightAnchor),
+        ])
       }
       copy.transform = original.transform
       copy.alpha = 0.0
     }
+    superview.layoutIfNeeded()
   }
 
   deinit {
@@ -154,17 +173,22 @@ protocol ReviewViewControllerDelegate: AnyObject {
   func showsSuccessRate() -> Bool
   func finishedAllReviewItems(_ reviewViewController: ReviewViewController)
 
+  // Only real review sessions show a Live Activity, not lessons.
+  @objc optional func showsLiveActivity() -> Bool
+
   @objc optional func tappedMenuButton(reviewViewController: ReviewViewController,
                                        menuButton: UIButton)
+  @objc optional func tappedCloseButton(reviewViewController: ReviewViewController,
+                                        closeButton: UIButton)
 }
 
 class ReviewViewController: UIViewController, UITextFieldDelegate, SubjectDelegate {
   private var kanaInput: TKMKanaInput!
   private let hapticGenerator = UIImpactFeedbackGenerator(style: UIImpactFeedbackGenerator
     .FeedbackStyle.light)
-  private let tickImage = UIImage(named: "checkmark.circle")
-  private let forwardArrowImage = UIImage(named: "ic_arrow_forward_white")
-  private let skipImage = UIImage(named: "goforward.plus")
+  private let tickImage = UIImage(systemName: "checkmark.circle")!
+  private let forwardArrowImage = Asset.icArrowForwardWhite.image
+  private let skipImage = UIImage(systemName: "goforward.plus")!
 
   private var services: TKMServices!
   private var showMenuButton: Bool!
@@ -174,23 +198,62 @@ class ReviewViewController: UIViewController, UITextFieldDelegate, SubjectDelega
   private var session: ReviewSession!
 
   private var lastMarkAnswerWasFirstTime = false
+  private var ankiModeCachedSubmit = false
+  private var isAnimatingSubjectDetailsView = false
+  private var isSubjectDetailsShown = false
 
-  private var previousSubjectGradient: CAGradientLayer!
+  private var isShowingWrongAnswer = false
+
+  private let previousSubjectArrow = UIImageView()
 
   private var previousSubject: TKMSubject?
   private var previousSubjectLabel: UILabel?
+
+  private var isPracticeSession = false
+  private let liveActivitySessionID = UUID()
+
+  private var isAnkiModeActiveForCurrentTask: Bool {
+    guard Settings.ankiMode else { return false }
+    switch Settings.ankiModeTaskType {
+    case .both: return true
+    case .readingOnly: return session.activeTaskType == .reading
+    case .meaningOnly: return session.activeTaskType == .meaning
+    }
+  }
 
   // These are set to match the keyboard animation.
   private var animationDuration: Double = kDefaultAnimationDuration
   private var animationCurve: UIView.AnimationCurve = kDefaultAnimationCurve
   private var previousKeyboardInsetHeight: CGFloat?
+  // The keyboard's inset height the last time it was shown.  Unlike previousKeyboardInsetHeight
+  // this isn't cleared when the keyboard hides, so we can put the answer field back in the right
+  // place before the keyboard reappears.
+  private var lastShownKeyboardInsetHeight: CGFloat?
 
   private var currentFontName: String!
-  private var normalFontName: String!
   private var availableFonts: [String]?
   private var defaultFontSize: Double!
 
   @IBOutlet private var menuButton: UIButton!
+
+  // The header over the subject: close, progress, quick settings.
+  private let closeButton = UIButton(type: .system)
+  private let settingsButton = UIButton(type: .system)
+  private let headerProgressLabel = UILabel()
+  private let headerAccuracyLabel = UILabel()
+  private let headerTrack = UIView()
+  private let headerFill = UIView()
+  private var headerFillWidth: NSLayoutConstraint!
+  // Level and SRS stage chips at the bottom of the subject.
+  private let levelChip = PillLabel()
+  private let srsChip = PillLabel()
+  private let chips = UIStackView()
+  // How far the subject's bottom edge is lifted so it's centred in the space above the chips,
+  // rather than over them. Zero when there are no chips or the subject details are shown.
+  private var chipsInset: CGFloat = 0
+  // How far the subject is nudged to stay put when the keyboard changes size slightly.
+  private var keyboardNudge: CGFloat = 0
+  private let waves = WavesView()
   @IBOutlet private var questionBackground: GradientView!
   @IBOutlet private var promptBackground: GradientView!
   @IBOutlet private var questionLabel: UILabel!
@@ -213,33 +276,50 @@ class ReviewViewController: UIViewController, UITextFieldDelegate, SubjectDelega
   @IBOutlet private var queueIcon: UIImageView!
   @IBOutlet private var levelLabel: UILabel!
 
+  @IBOutlet private var answerFieldLeadingConstraint: NSLayoutConstraint!
+  @IBOutlet private var answerFieldTrailingConstraint: NSLayoutConstraint!
   @IBOutlet private var answerFieldToBottomConstraint: NSLayoutConstraint!
   @IBOutlet private var answerFieldToSubjectDetailsViewConstraint: NSLayoutConstraint!
   @IBOutlet private var previousSubjectButtonWidthConstraint: NSLayoutConstraint!
   @IBOutlet private var previousSubjectButtonHeightConstraint: NSLayoutConstraint!
+  @IBOutlet private var questionLabelLeadingConstraint: NSLayoutConstraint!
+  @IBOutlet private var questionLabelTrailingConstraint: NSLayoutConstraint!
   @IBOutlet private var questionLabelBottomConstraint: NSLayoutConstraint!
+
+  @IBOutlet private var successRateIconWidthConstraint: NSLayoutConstraint!
+  @IBOutlet private var doneIconWidthConstraint: NSLayoutConstraint!
+  @IBOutlet private var queueIconWidthConstraint: NSLayoutConstraint!
+  @IBOutlet private var wrapUpIconWidthConstraint: NSLayoutConstraint!
+  @IBOutlet private var promptLabelHeightConstraint: NSLayoutConstraint!
+  @IBOutlet private var answerFieldHeightConstraint: NSLayoutConstraint!
 
   required init?(coder: NSCoder) {
     super.init(coder: coder)
     kanaInput = TKMKanaInput(delegate: self)
   }
 
-  @objc
   public func setup(services: TKMServices,
                     items: [ReviewItem],
                     showMenuButton: Bool,
                     showSubjectHistory: Bool,
-                    delegate: ReviewViewControllerDelegate) {
+                    delegate: ReviewViewControllerDelegate,
+                    isPracticeSession: Bool = false) {
     self.services = services
     self.showMenuButton = showMenuButton
     self.showSubjectHistory = showSubjectHistory
     self.delegate = delegate
+    self.isPracticeSession = isPracticeSession
 
-    session = ReviewSession(services: services, items: items)
+    session = ReviewSession(services: services, items: items,
+                            isPracticeSession: isPracticeSession)
   }
 
   public var activeQueueLength: Int {
     session.activeQueueLength
+  }
+
+  public var canWrapUp: Bool {
+    session.canWrapUp
   }
 
   public var tasksAnsweredCorrectly: Int {
@@ -254,14 +334,51 @@ class ReviewViewController: UIViewController, UITextFieldDelegate, SubjectDelega
     super.viewDidLoad()
 
     TKMStyle.addShadowToView(questionLabel, offset: 1, opacity: 0.2, radius: 4)
-    TKMStyle.addShadowToView(previousSubjectButton, offset: 0, opacity: 0.7, radius: 4)
 
-    wrapUpIcon.image = UIImage(named: "baseline_access_time_black_24pt")?
+    // The subject sits on a block of its colour with rounded bottom corners and a faint wave
+    // pattern, above paper.
+    view.backgroundColor = TKMStyle.Color.background
+    questionBackground.layer.cornerRadius = 28
+    questionBackground.layer.cornerCurve = .continuous
+    questionBackground.layer.maskedCorners = [.layerMinXMaxYCorner, .layerMaxXMaxYCorner]
+    questionBackground.clipsToBounds = true
+    waves.waveColor = UIColor.white.withAlphaComponent(0.08)
+    // A faint dark fill between the lines, like the mocks.
+    waves.fillColor = UIColor.black.withAlphaComponent(0.08)
+    waves.radius = 36
+    waves.translatesAutoresizingMaskIntoConstraints = false
+    waves.isHidden = !Settings.showWavesBackground
+    questionBackground.insertSubview(waves, at: 0)
+
+    setUpHeader()
+    setUpChips()
+    NSLayoutConstraint.activate([
+      waves.leadingAnchor.constraint(equalTo: questionBackground.leadingAnchor),
+      waves.trailingAnchor.constraint(equalTo: questionBackground.trailingAnchor),
+      waves.bottomAnchor.constraint(equalTo: questionBackground.bottomAnchor),
+      waves.heightAnchor.constraint(equalTo: questionBackground.heightAnchor, multiplier: 0.3),
+    ])
+
+    wrapUpIcon.image = Asset.baselineAccessTimeBlack24pt.image
       .withRenderingMode(UIImage.RenderingMode.alwaysTemplate)
 
-    previousSubjectGradient = CAGradientLayer()
-    previousSubjectGradient.cornerRadius = 4.0
-    previousSubjectButton.layer.addSublayer(previousSubjectGradient)
+    // Styled like the level and SRS chips, with an arrow to show it goes back to the last review.
+    previousSubjectButton.backgroundColor = UIColor.white.withAlphaComponent(0.18)
+    previousSubjectButton.layer.cornerCurve = .continuous
+    previousSubjectButton.accessibilityLabel = "Last review"
+    previousSubjectArrow.image = UIImage(systemName: "arrow.uturn.backward",
+                                         withConfiguration: UIImage
+                                           .SymbolConfiguration(pointSize: 11,
+                                                                weight: .bold))
+    previousSubjectArrow.tintColor = .white
+    previousSubjectArrow.isUserInteractionEnabled = false
+    previousSubjectArrow.translatesAutoresizingMaskIntoConstraints = false
+    previousSubjectButton.addSubview(previousSubjectArrow)
+    NSLayoutConstraint.activate([
+      previousSubjectArrow.leadingAnchor.constraint(equalTo: previousSubjectButton.leadingAnchor,
+                                                    constant: kPreviousSubjectHorizontalPadding),
+      previousSubjectArrow.centerYAnchor.constraint(equalTo: previousSubjectButton.centerYAnchor),
+    ])
 
     nd.add(name: UIResponder.keyboardWillShowNotification) { [weak self] notification in
       self?.keyboardWillShow(notification)
@@ -284,8 +401,7 @@ class ReviewViewController: UIViewController, UITextFieldDelegate, SubjectDelega
       menuButton.isHidden = true
     }
 
-    normalFontName = TKMStyle.japaneseFontName
-    currentFontName = normalFontName
+    currentFontName = TKMStyle.japaneseFontName
     defaultFontSize = Double(questionLabel.font.pointSize)
 
     questionLabel.isUserInteractionEnabled = false
@@ -293,6 +409,11 @@ class ReviewViewController: UIViewController, UITextFieldDelegate, SubjectDelega
     let shortPressRecognizer =
       UITapGestureRecognizer(target: self, action: #selector(didShortPressQuestionLabel))
     questionBackground.addGestureRecognizer(shortPressRecognizer)
+
+    let mainViewTapRecognizer =
+      UITapGestureRecognizer(target: self, action: #selector(didTapAnswerArea))
+    mainViewTapRecognizer.cancelsTouchesInView = false
+    view.addGestureRecognizer(mainViewTapRecognizer)
 
     let leftSwipeRecognizer = UISwipeGestureRecognizer(target: self,
                                                        action: #selector(didSwipeQuestionLabel))
@@ -306,18 +427,283 @@ class ReviewViewController: UIViewController, UITextFieldDelegate, SubjectDelega
     leftSwipeRecognizer.require(toFail: shortPressRecognizer)
     rightSwipeRecognizer.require(toFail: shortPressRecognizer)
 
+    resizeViewsForFontSize()
     viewDidLayoutSubviews()
+  }
+
+  // MARK: - Header and chips
+
+  private func makeHeaderButton(_ button: UIButton, symbol: String, label: String) {
+    var config = UIButton.Configuration.filled()
+    config.image = UIImage(systemName: symbol,
+                           withConfiguration: UIImage.SymbolConfiguration(pointSize: 15,
+                                                                          weight: .bold))
+    config.baseForegroundColor = .white
+    config.baseBackgroundColor = UIColor.white.withAlphaComponent(0.16)
+    config.cornerStyle = .capsule
+    button.configuration = config
+    button.accessibilityLabel = label
+    button.translatesAutoresizingMaskIntoConstraints = false
+  }
+
+  private func setUpHeader() {
+    // The storyboard's stats row, progress bar and menu button are replaced by this header.
+    for v: UIView in [progressBar, menuButton, successRateIcon, successRateLabel, doneIcon,
+                      doneLabel, queueIcon, queueLabel, wrapUpIcon, wrapUpLabel] {
+      v.alpha = 0
+    }
+
+    makeHeaderButton(closeButton, symbol: "xmark", label: "End session")
+    closeButton.addAction(UIAction { [unowned self] _ in
+      self.delegate.tappedCloseButton?(reviewViewController: self, closeButton: self.closeButton)
+    }, for: .touchUpInside)
+    makeHeaderButton(settingsButton, symbol: "slider.horizontal.3", label: "Quick settings")
+    settingsButton.addAction(UIAction { [unowned self] _ in
+      self.delegate.tappedMenuButton?(reviewViewController: self, menuButton: self.settingsButton)
+    }, for: .touchUpInside)
+    if showMenuButton {
+      closeButton.isHidden = delegate.tappedCloseButton == nil
+    } else {
+      // The lessons screen draws its own back button over this corner, so keep the close button's
+      // space (invisibly) to stop the progress label sliding underneath it.
+      closeButton.alpha = 0
+      closeButton.isUserInteractionEnabled = false
+      closeButton.accessibilityElementsHidden = true
+    }
+    settingsButton.isHidden = !showMenuButton
+
+    for label in [headerProgressLabel, headerAccuracyLabel] {
+      label.font = UIFont.systemFont(ofSize: 13, weight: .bold)
+      label.textColor = .white
+    }
+    headerAccuracyLabel.textAlignment = .right
+    headerAccuracyLabel.isHidden = !delegate.showsSuccessRate()
+    headerTrack.backgroundColor = UIColor.white.withAlphaComponent(0.22)
+    headerTrack.layer.cornerRadius = 3
+    headerTrack.clipsToBounds = true
+    headerFill.backgroundColor = .white
+    headerFill.layer.cornerRadius = 3
+
+    let labels = UIStackView(arrangedSubviews: [headerProgressLabel, headerAccuracyLabel])
+    let middle = UIStackView(arrangedSubviews: [labels, headerTrack])
+    middle.axis = .vertical
+    middle.spacing = 6
+    headerFill.translatesAutoresizingMaskIntoConstraints = false
+    headerTrack.addSubview(headerFill)
+
+    let header = UIStackView(arrangedSubviews: [closeButton, middle, settingsButton])
+    header.alignment = .center
+    header.spacing = 12
+    header.translatesAutoresizingMaskIntoConstraints = false
+    view.addSubview(header)
+
+    headerFillWidth = headerFill.widthAnchor.constraint(equalToConstant: 0)
+    // The subject used to sit just below the old stats row; it now sits below this header, which
+    // is taller, so it doesn't slide under it when the subject block shrinks.
+    var ancestor = questionLabel.superview
+    while let v = ancestor {
+      for constraint in v.constraints where
+        (constraint.firstItem as? UIView) == questionLabel && constraint.firstAttribute == .top {
+        constraint.isActive = false
+      }
+      ancestor = v.superview
+    }
+    let headerTopToSafeArea = header.topAnchor
+      .constraint(equalTo: view.safeAreaLayoutGuide.topAnchor,
+                  constant: 4)
+    headerTopToSafeArea.priority = .defaultHigh
+    NSLayoutConstraint.activate([
+      questionLabel.topAnchor.constraint(equalTo: header.bottomAnchor, constant: 4),
+      header.topAnchor.constraint(greaterThanOrEqualTo: view.safeAreaLayoutGuide.topAnchor,
+                                  constant: 4),
+      // Keep the close button clear of rounded display corners when there is no top safe area
+      // (e.g. iPhone Duo, whose status bar sits on the side edge).
+      header.topAnchor.constraint(greaterThanOrEqualTo: view.topAnchor, constant: 16),
+      headerTopToSafeArea,
+      // Fixed so the subject below can't stretch it.
+      header.heightAnchor.constraint(equalToConstant: 48),
+      header.leadingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.leadingAnchor,
+                                      constant: 16),
+      header.trailingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.trailingAnchor,
+                                       constant: -16),
+      closeButton.widthAnchor.constraint(equalToConstant: 44),
+      closeButton.heightAnchor.constraint(equalToConstant: 44),
+      settingsButton.widthAnchor.constraint(equalToConstant: 44),
+      settingsButton.heightAnchor.constraint(equalToConstant: 44),
+      headerTrack.heightAnchor.constraint(equalToConstant: 6),
+      headerFill.leadingAnchor.constraint(equalTo: headerTrack.leadingAnchor),
+      headerFill.topAnchor.constraint(equalTo: headerTrack.topAnchor),
+      headerFill.bottomAnchor.constraint(equalTo: headerTrack.bottomAnchor),
+      headerFillWidth,
+    ])
+  }
+
+  private func updateHeader(completed: Int, total: Int) {
+    let current = min(completed + 1, max(total, 1))
+    var text = "\(current) of \(total)"
+    if session.wrappingUp {
+      text += " · wrapping up"
+    }
+    headerProgressLabel.text = text
+    headerProgressLabel.accessibilityLabel = "Review \(current) of \(total)"
+    headerAccuracyLabel.text = "✓ " + session.successRateText
+    headerAccuracyLabel.accessibilityLabel = session.successRateText + " correct so far"
+
+    view.layoutIfNeeded()
+    let fraction = total == 0 ? 0 : CGFloat(completed) / CGFloat(total)
+    headerFillWidth.constant = headerTrack.bounds.width * fraction
+    UIView.animate(withDuration: animationDuration) { self.headerTrack.layoutIfNeeded() }
+  }
+
+  private func setUpChips() {
+    chips.addArrangedSubview(levelChip)
+    chips.addArrangedSubview(srsChip)
+    chips.spacing = 8
+    chips.translatesAutoresizingMaskIntoConstraints = false
+    questionBackground.addSubview(chips)
+    NSLayoutConstraint.activate([
+      chips.centerXAnchor.constraint(equalTo: questionBackground.centerXAnchor),
+      chips.bottomAnchor.constraint(equalTo: questionBackground.bottomAnchor,
+                                    constant: -kChipsBottomMargin),
+    ])
+
+    // The previous subject pill sits in line with the chips, instead of a fixed distance above the
+    // prompt.
+    for constraint in view.constraints where
+      (constraint.secondItem as? UIView) == previousSubjectButton &&
+      constraint.secondAttribute == .bottom {
+      constraint.isActive = false
+    }
+    previousSubjectButton.centerYAnchor.constraint(equalTo: chips.centerYAnchor).isActive = true
+  }
+
+  private func updateChips() {
+    guard let assignment = session.activeAssignment else { return }
+    // Practice items have no level. The SRS stage is only shown if the user asked for the SRS
+    // level indicator, since knowing it can bias the answer.
+    levelChip.isHidden = assignment.level <= 0
+    levelChip.text = "Level \(assignment.level)"
+    srsChip.isHidden = Settings.srsLevelIndicatorStyle != .bubble
+    srsChip.text = assignment.srsStage.description
+    updateChipsInset(subjectDetailsShown: !subjectDetailsView.isHidden)
+  }
+
+  private func updateChipsInset(subjectDetailsShown: Bool) {
+    let hasChips = !levelChip.isHidden || !srsChip.isHidden
+    if hasChips, !subjectDetailsShown {
+      let chipsHeight = chips.systemLayoutSizeFitting(UIView.layoutFittingCompressedSize).height
+      chipsInset = kChipsBottomMargin + chipsHeight
+    } else {
+      chipsInset = 0
+    }
+    updateQuestionLabelBottom()
+  }
+
+  private func updateQuestionLabelBottom() {
+    questionLabelBottomConstraint.constant = chipsInset + keyboardNudge
+  }
+
+  override func traitCollectionDidChange(_ previousTraitCollection: UITraitCollection?) {
+    // Redraw the background gradients if dark/light mode changed.
+    if let previousTraitCollection = previousTraitCollection {
+      if previousTraitCollection.userInterfaceStyle != traitCollection.userInterfaceStyle {
+        questionBackground
+          .colors = TKMStyle.gradient(forAssignment: session.activeAssignment)
+        promptBackground.colors = session.activeTaskType == .meaning ? TKMStyle
+          .meaningGradient : TKMStyle.readingGradient
+        updateAnswerFieldStyle()
+      }
+      if previousTraitCollection.preferredContentSizeCategory != traitCollection
+        .preferredContentSizeCategory {
+        resizeViewsForFontSize()
+      }
+    }
+  }
+
+  // The reading strip is ink in light mode but paper in dark mode, so in dark mode the answer
+  // field on it is drawn as it would be on paper in light mode.
+  private func updateAnswerFieldStyle() {
+    let isReading = session.activeTaskType == .reading
+    let isDark = traitCollection.userInterfaceStyle == .dark
+    answerField.isOnInk = isReading && !isDark
+    answerField.overrideUserInterfaceStyle = isReading && isDark ? .light : .unspecified
+    answerField.keyboardAppearance = isDark ? .dark : .default
+  }
+
+  func resizeViewsForFontSize() {
+    // Scale the icons based on the system font size.
+    let iconSize = UIFontMetrics(forTextStyle: .caption1).scaledValue(for: 16.0)
+    successRateIconWidthConstraint.constant = iconSize
+    doneIconWidthConstraint.constant = iconSize
+    queueIconWidthConstraint.constant = iconSize
+    wrapUpIconWidthConstraint.constant = iconSize
+
+    // Scale the prompt and answer field heights.
+    promptLabelHeightConstraint.constant = UIFontMetrics(forTextStyle: .subheadline)
+      .scaledValue(for: 40.0)
+    answerFieldHeightConstraint.constant =
+      UIFontMetrics(forTextStyle: .title2).scaledValue(for: 64.0)
+  }
+
+  override func viewSafeAreaInsetsDidChange() {
+    super.viewSafeAreaInsetsDidChange()
+    updateHorizontalLayout(subjectDetailsShown: isSubjectDetailsShown)
   }
 
   override func viewDidLayoutSubviews() {
     super.viewDidLayoutSubviews()
 
+    updateHorizontalLayout(subjectDetailsShown: isSubjectDetailsShown)
+
     // Fix the extra inset at the top of the subject details view. This isn't necessary after iOS
     // 15.
     if #available(iOS 15.0, *) {} else {
       subjectDetailsView
-        .contentInset = UIEdgeInsets(top: -view.tkm_safeAreaInsets.top, left: 0, bottom: 0,
+        .contentInset = UIEdgeInsets(top: -view.safeAreaInsets.top, left: 0, bottom: 0,
                                      right: 0)
+    }
+  }
+
+  // Keeps the question label physically centred while clearing any side status bar symmetrically,
+  // and only insets the answer bar into an asymmetric side safe area (like iPhone Duo's top-right
+  // status bar) when the subject details view is shown and pulls the bar up beside it.
+  private func updateHorizontalLayout(subjectDetailsShown: Bool) {
+    let safeArea = view.safeAreaInsets
+    let symmetricSafeInset = max(safeArea.left, safeArea.right)
+
+    if questionLabelLeadingConstraint.constant != symmetricSafeInset {
+      questionLabelLeadingConstraint.constant = symmetricSafeInset
+    }
+    if questionLabelTrailingConstraint.constant != symmetricSafeInset {
+      questionLabelTrailingConstraint.constant = symmetricSafeInset
+    }
+
+    let answerLeading: CGFloat
+    let answerTrailing: CGFloat
+    if subjectDetailsShown {
+      // Align the rounded answer box with the inset-grouped cards directly below it, while
+      // guaranteeing it stays clear of any horizontal safe area inset.
+      let cardLeading = max(subjectDetailsView.layoutMargins.left, safeArea.left)
+      let cardTrailing = max(subjectDetailsView.layoutMargins.right, safeArea.right)
+      answerLeading = max(0, cardLeading - AnswerTextField.horizontalInset)
+      answerTrailing = max(0, cardTrailing - AnswerTextField.horizontalInset)
+    } else if safeArea.left != safeArea.right {
+      // Asymmetric horizontal safe area (iPhone Duo): while typing, the answer bar sits below the
+      // top-right status bar pill, so keep it full-width and centred with the keyboard.
+      answerLeading = 0
+      answerTrailing = 0
+    } else {
+      // Symmetric horizontal safe area (standard portrait or landscape notched iPhone): respect
+      // safeAreaInsets so the bar stays centred and clear of any side notch / Dynamic Island.
+      answerLeading = safeArea.left
+      answerTrailing = safeArea.right
+    }
+
+    if answerFieldLeadingConstraint.constant != answerLeading {
+      answerFieldLeadingConstraint.constant = answerLeading
+    }
+    if answerFieldTrailingConstraint.constant != answerTrailing {
+      answerFieldTrailingConstraint.constant = answerTrailing
     }
   }
 
@@ -332,6 +718,9 @@ class ReviewViewController: UIViewController, UITextFieldDelegate, SubjectDelega
     SiriShortcutHelper.shared
       .attachShortcutActivity(self, type: .reviews)
     navigationController?.setNavigationBarHidden(true, animated: false)
+    // Coming back from a settings page opened from the quick settings menu closes the menu without
+    // animating it, so quickSettingsMenuDidClose() isn't called.
+    isKeyboardHiddenForMenu = false
     if subjectDetailsView.isHidden {
       answerField.becomeFirstResponder()
       answerField.reloadInputViews()
@@ -352,6 +741,28 @@ class ReviewViewController: UIViewController, UITextFieldDelegate, SubjectDelega
 
   @objc public func focusAnswerField() {
     answerField.becomeFirstResponder()
+  }
+
+  // While the quick settings menu is open the layout stays as it was with the keyboard up, so the
+  // screen doesn't reflow behind the menu as it slides in, and doesn't jump when the keyboard comes
+  // back as it closes.
+  private var isKeyboardHiddenForMenu = false
+
+  func quickSettingsMenuWillOpen() {
+    isKeyboardHiddenForMenu = true
+  }
+
+  // Puts the layout back if the keyboard didn't come back when the menu closed (for example while
+  // an answer is shown).
+  func quickSettingsMenuDidClose() {
+    guard isKeyboardHiddenForMenu else { return }
+    isKeyboardHiddenForMenu = false
+    if !answerField.isFirstResponder {
+      UIView.animate(withDuration: animationDuration) {
+        self.resetKeyboardLayout()
+        self.view.layoutIfNeeded()
+      }
+    }
   }
 
   override var preferredStatusBarStyle: UIStatusBarStyle {
@@ -377,7 +788,18 @@ class ReviewViewController: UIViewController, UITextFieldDelegate, SubjectDelega
   }
 
   private func keyboardWillHide() {
+    if isKeyboardHiddenForMenu {
+      return
+    }
+    resetKeyboardLayout()
+  }
+
+  private func resetKeyboardLayout() {
     subjectDetailsView.contentInset = .zero
+    answerFieldToBottomConstraint.constant = 0
+    keyboardNudge = 0
+    updateQuestionLabelBottom()
+    previousKeyboardInsetHeight = nil
   }
 
   private func resizeKeyboard(toHeight height: Double) {
@@ -395,17 +817,19 @@ class ReviewViewController: UIViewController, UITextFieldDelegate, SubjectDelega
     let insetHeight = max(0, CGFloat(height) - distanceFromViewBottomToWindowBottom)
 
     answerFieldToBottomConstraint.constant = insetHeight
+    lastShownKeyboardInsetHeight = insetHeight
 
     // When the keyboard changes size by a small amount (the autocorrect bar is shown/hidden) try
     // to avoid moving the question label by offsetting its bottom constraint by the same amount the
     // keyboard moved.
     if let previousKeyboardInsetHeight = previousKeyboardInsetHeight,
        abs(insetHeight - previousKeyboardInsetHeight) <= kSmallKeyboardHeightChange {
-      questionLabelBottomConstraint.constant = previousKeyboardInsetHeight - insetHeight
+      keyboardNudge = previousKeyboardInsetHeight - insetHeight
     } else {
-      questionLabelBottomConstraint.constant = 0
+      keyboardNudge = 0
       previousKeyboardInsetHeight = insetHeight
     }
+    updateQuestionLabelBottom()
 
     var subjectDetailsViewInset = subjectDetailsView.contentInset
     subjectDetailsViewInset.bottom = insetHeight
@@ -422,11 +846,11 @@ class ReviewViewController: UIViewController, UITextFieldDelegate, SubjectDelega
   }
 
   override func prepare(for segue: UIStoryboardSegue, sender: Any?) {
-    switch segue.identifier {
-    case "reviewSummary":
+    switch StoryboardSegue.Review(segue) {
+    case .reviewSummary:
       let vc = segue.destination as! ReviewSummaryViewController
       vc.setup(services: services, items: session.completedReviews)
-    case "subjectDetails":
+    case .subjectDetails:
       let vc = segue.destination as! SubjectDetailsViewController
       vc.setup(services: services, subject: sender as! TKMSubject)
     default:
@@ -434,19 +858,39 @@ class ReviewViewController: UIViewController, UITextFieldDelegate, SubjectDelega
     }
   }
 
+  private func endLiveActivity() {
+    if #available(iOS 16.2, *) {
+      ReviewLiveActivityManager.shared.end(sessionID: liveActivitySessionID)
+    }
+  }
+
   @objc public func endReviewSession() {
-    performSegue(withIdentifier: "reviewSummary", sender: self)
+    endLiveActivity()
+    if session.completedReviews.isEmpty {
+      // There's nothing to show in the summary.
+      navigationController?.popToRootViewController(animated: true)
+      return
+    }
+    perform(segue: StoryboardSegue.Review.reviewSummary, sender: self)
   }
 
   // MARK: - Setup
 
   private func randomTask() {
-    TKMStyle.withTraitCollection(traitCollection) {
-      if session.activeQueueLength == 0 {
-        delegate.finishedAllReviewItems(self)
-        return
-      }
+    if session.activeQueueLength == 0 {
+      endLiveActivity()
+      delegate.finishedAllReviewItems(self)
+      return
+    }
 
+    // Choose a random task from the active queue.
+    session.nextTask()
+
+    updateViewForCurrentTask()
+  }
+
+  private func updateViewForCurrentTask(updateFirstResponder: Bool = true) {
+    TKMStyle.withTraitCollection(traitCollection) {
       // Update the progress labels.
       let queueLength = Int(session.activeQueueLength + session.reviewQueueLength)
       let doneText = String(session.reviewsCompleted)
@@ -455,6 +899,13 @@ class ReviewViewController: UIViewController, UITextFieldDelegate, SubjectDelega
 
       // Update the progress bar.
       let totalLength = queueLength + session.reviewsCompleted
+      updateHeader(completed: session.reviewsCompleted, total: totalLength)
+      if #available(iOS 16.2, *), !isPracticeSession, delegate.showsLiveActivity?() == true {
+        ReviewLiveActivityManager.shared.setProgress(sessionID: liveActivitySessionID,
+                                                     completed: session.reviewsCompleted,
+                                                     total: totalLength)
+      }
+      updateChips()
       if totalLength == 0 {
         progressBar.setProgress(0.0, animated: true)
       } else {
@@ -462,14 +913,12 @@ class ReviewViewController: UIViewController, UITextFieldDelegate, SubjectDelega
                                 animated: true)
       }
 
-      // Choose a random task from the active queue.
-      session.nextTask()
-
       // Fill the question labels.
       var subjectTypePrompt: String
       var taskTypePrompt: String
       var promptGradient: [CGColor]
       var promptTextColor: UIColor
+      var promptColor: UIColor
       var taskTypePlaceholder: String
 
       switch session.activeAssignment.subjectType {
@@ -487,20 +936,28 @@ class ReviewViewController: UIViewController, UITextFieldDelegate, SubjectDelega
         kanaInput.enabled = false
         taskTypePrompt = session.activeAssignment.subjectType == .radical ? "Name" : "Meaning"
         promptGradient = TKMStyle.meaningGradient
+        promptColor = TKMStyle.meaningColor1
         promptTextColor = kMeaningTextColor
         taskTypePlaceholder = "Your Response"
-        if Settings.ankiMode {
+        if isAnkiModeActiveForCurrentTask {
           taskTypePlaceholder = "Show answer"
         }
       case .reading:
         kanaInput.enabled = true
         taskTypePrompt = "Reading"
         promptGradient = TKMStyle.readingGradient
+        promptColor = TKMStyle.readingColor1
         promptTextColor = kReadingTextColor
         taskTypePlaceholder = "答え"
-        if Settings.ankiMode {
+        if isAnkiModeActiveForCurrentTask {
           taskTypePlaceholder = "答えを見せる"
         }
+      }
+
+      if session.activeAssignment.subjectType != .radical,
+         isAnkiModeActiveForCurrentTask,
+         Settings.ankiModeCombineReadingMeaning {
+        taskTypePrompt = Settings.meaningFirst ? "Meaning + Reading" : "Reading + Meaning"
       }
 
       // Choose a random font.
@@ -516,15 +973,19 @@ class ReviewViewController: UIViewController, UITextFieldDelegate, SubjectDelega
       promptLabel!.textColor = promptTextColor
 
       // Submit button.
-
       if Settings.allowSkippingReviews {
         // Change the skip button icon.
         submitButton.setImage(skipImage, for: .normal)
-      } else if !Settings.ankiMode {
-        submitButton.isEnabled = false
-      } else {
+        submitButton.isEnabled = true
+        submitButton.isHidden = false
+      } else if isAnkiModeActiveForCurrentTask {
         // Hide the submit button in Anki mode if skipping reviews are off
         submitButton.isHidden = true
+      } else {
+        // Normal mode: button visible but disabled until text entered
+        submitButton.setImage(tickImage, for: .normal)
+        submitButton.isEnabled = false
+        submitButton.isHidden = false
       }
 
       // Background gradients.
@@ -532,6 +993,8 @@ class ReviewViewController: UIViewController, UITextFieldDelegate, SubjectDelega
         .animateColors(to: TKMStyle.gradient(forAssignment: session.activeAssignment),
                        duration: animationDuration)
       promptBackground.animateColors(to: promptGradient, duration: animationDuration)
+      // The page behind the subject's rounded corners and the answer field matches the prompt.
+      UIView.animate(withDuration: animationDuration) { self.view.backgroundColor = promptColor }
 
       // Accessibility.
       successRateLabel.accessibilityLabel = session.successRateText + " correct so far"
@@ -542,7 +1005,8 @@ class ReviewViewController: UIViewController, UITextFieldDelegate, SubjectDelega
 
       answerField.text = nil
       answerField.textColor = TKMStyle.Color.label
-      answerField.backgroundColor = TKMStyle.Color.background
+      answerField.backgroundColor = .clear
+      updateAnswerFieldStyle()
       answerField.placeholder = taskTypePlaceholder
       if let firstReading = session.activeSubject.primaryReadings.first {
         kanaInput.alphabet = (firstReading.hasType && firstReading.type == .onyomi &&
@@ -554,7 +1018,10 @@ class ReviewViewController: UIViewController, UITextFieldDelegate, SubjectDelega
       answerField.useJapaneseKeyboard = Settings
         .autoSwitchKeyboard && session.activeTaskType == .reading
 
-      if Settings.showSRSLevelIndicator {
+      // The SRS dots are only visible in the dots style, but they're set in the bubble style too
+      // because the level-up animation explodes them.
+      levelLabel.alpha = Settings.srsLevelIndicatorStyle == .dots ? 1 : 0
+      if Settings.srsLevelIndicatorStyle != .none {
         levelLabel.attributedText = getDots(stage: session.activeAssignment.srsStage)
       } else {
         levelLabel.attributedText = nil
@@ -562,36 +1029,28 @@ class ReviewViewController: UIViewController, UITextFieldDelegate, SubjectDelega
 
       let setupContextFunc = {
         (ctx: AnimationContext) in
-        if !(self.questionLabel.attributedText?
-          .isEqual(to: self.session.activeSubject.japaneseText) ?? false) ||
-          self.questionLabel.font.familyName != self.currentFontName {
+        let fontSize = self.questionLabelFontSize()
+        let questionText = japaneseText(self.session.activeSubject, imageSize: fontSize * 0.85)
+        if !(self.questionLabel.attributedText?.isEqual(to: questionText) ?? false) ||
+          self.questionLabel.font.fontName != self.currentFontName ||
+          self.questionLabel.font.pointSize != fontSize {
           ctx.addFadingLabel(original: self.questionLabel!)
-          self.questionLabel
-            .font = UIFont(name: self.currentFontName, size: self.questionLabelFontSize())
-          self.questionLabel.attributedText = self.session.activeSubject.japaneseText
+          self.questionLabel.font = UIFont(name: self.currentFontName, size: fontSize)
+          self.questionLabel.attributedText = questionText
         }
-        if self.wrapUpLabel.text != wrapUpText {
-          ctx.addFadingLabel(original: self.wrapUpLabel!)
-          self.wrapUpLabel.text = wrapUpText
-        }
-        if self.successRateLabel.text != self.session.successRateText {
-          ctx.addFadingLabel(original: self.successRateLabel!)
-          self.successRateLabel.text = self.session.successRateText
-        }
-        if self.doneLabel.text != doneText {
-          ctx.addFadingLabel(original: self.doneLabel!)
-          self.doneLabel.text = doneText
-        }
-        if self.queueLabel.text != queueText {
-          ctx.addFadingLabel(original: self.queueLabel!)
-          self.queueLabel.text = queueText
-        }
+        // The old stats labels are hidden behind the header, so they're updated without the fade
+        // (which would make them visible again).
+        self.wrapUpLabel.text = wrapUpText
+        self.successRateLabel.text = self.session.successRateText
+        self.doneLabel.text = doneText
+        self.queueLabel.text = queueText
         if self.promptLabel.attributedText?.string != prompt.string {
           ctx.addFadingLabel(original: self.promptLabel!)
           self.promptLabel.attributedText = prompt
         }
       }
-      animateSubjectDetailsView(shown: false, setupContextFunc: setupContextFunc)
+      animateSubjectDetailsView(shown: false, setupContextFunc: setupContextFunc,
+                                updateFirstResponder: updateFirstResponder)
     }
   }
 
@@ -615,7 +1074,7 @@ class ReviewViewController: UIViewController, UITextFieldDelegate, SubjectDelega
   }
 
   func nextCustomFont(thatCanRenderText _: String) -> String? {
-    if let availableFonts = self.availableFonts,
+    if let availableFonts = availableFonts,
        let index = availableFonts.firstIndex(of: currentFontName) {
       if index + 1 >= availableFonts.count {
         return availableFonts.first
@@ -627,7 +1086,7 @@ class ReviewViewController: UIViewController, UITextFieldDelegate, SubjectDelega
   }
 
   func previousCustomFont(thatCanRenderText _: String) -> String? {
-    if let availableFonts = self.availableFonts,
+    if let availableFonts = availableFonts,
        let index = availableFonts.firstIndex(of: currentFontName) {
       if index == 0 {
         return availableFonts.last
@@ -643,32 +1102,37 @@ class ReviewViewController: UIViewController, UITextFieldDelegate, SubjectDelega
       // Re-set the supported fonts when we pick a random one as that is the first
       // step.
       availableFonts = fontsThatCanRenderText(text, exclude: nil).sorted()
-      return availableFonts?.randomElement() ?? normalFontName
+      return availableFonts?.randomElement() ?? TKMStyle.japaneseFontName
     } else {
-      return normalFontName
+      return TKMStyle.japaneseFontName
     }
   }
 
   // MARK: - Animation
 
   private func animateSubjectDetailsView(shown: Bool,
-                                         setupContextFunc: ((AnimationContext) -> Void)?) {
+                                         setupContextFunc: ((AnimationContext) -> Void)?,
+                                         updateFirstResponder: Bool) {
     let cheats = delegate.allowsCheats(forReviewItem: session.activeTask)
 
     if shown {
       subjectDetailsView.isHidden = false
-      if cheats, !Settings.ankiMode {
+      if cheats, !isAnkiModeActiveForCurrentTask {
         addSynonymButton.isHidden = false
       }
-      if Settings.ankiMode, Settings.allowSkippingReviews {
+      if isAnkiModeActiveForCurrentTask, Settings.allowSkippingReviews {
         submitButton.isHidden = true
+      } else if !isAnkiModeActiveForCurrentTask {
+        // Normal mode: show submit button to continue after incorrect answer
+        submitButton.isHidden = false
+        submitButton.isEnabled = true
       }
     } else {
       if previousSubject != nil {
         previousSubjectLabel?.isHidden = false
         previousSubjectButton.isHidden = false
       }
-      if Settings.ankiMode, Settings.allowSkippingReviews {
+      if isAnkiModeActiveForCurrentTask, Settings.allowSkippingReviews {
         submitButton.isHidden = false
       }
     }
@@ -678,12 +1142,16 @@ class ReviewViewController: UIViewController, UITextFieldDelegate, SubjectDelega
       (Settings.allowSkippingReviews ? skipImage : tickImage)
     submitButton.setImage(submitButtonImage, for: .normal)
 
-    // We have to do the UIView animation this way (rather than using the block syntax) so we can set
+    // We have to do the UIView animation this way (rather than using the block syntax) so we can
+    // set
     // UIViewAnimationCurve.  Create a context to pass to the stop selector.
     let context = AnimationContext(cheats: cheats, subjectDetailsViewShown: shown)
     if let setupContextFunc = setupContextFunc {
       setupContextFunc(context)
     }
+
+    isAnimatingSubjectDetailsView = true
+    isSubjectDetailsShown = shown
 
     UIView.beginAnimations(nil, context: Unmanaged.passRetained(context).toOpaque())
     UIView.setAnimationDelegate(self)
@@ -694,19 +1162,34 @@ class ReviewViewController: UIViewController, UITextFieldDelegate, SubjectDelega
 
     // Constraints.
     answerFieldToBottomConstraint.isActive = !shown
+    updateHorizontalLayout(subjectDetailsShown: shown)
     if shown {
-      questionLabelBottomConstraint.constant = 0
+      keyboardNudge = 0
+    } else if updateFirstResponder, !isAnkiModeActiveForCurrentTask, !answerField.isFirstResponder,
+              let keyboardInsetHeight = lastShownKeyboardInsetHeight {
+      // The keyboard is about to reappear, but keyboardWillShow arrives after this layout pass.
+      // Without this the answer field would animate towards the bottom of the screen, then the
+      // keyboard's own animation would be added on top, making the question overshoot and
+      // bounce back up.  Move it straight to where the keyboard will put it instead.
+      answerFieldToBottomConstraint.constant = keyboardInsetHeight
     }
+    updateChipsInset(subjectDetailsShown: shown)
 
     // Enable/disable the answer field, and set its first responder status.
     // This makes the keyboard appear or disappear immediately.  We need this animation to happen
     // here so it's in sync with the others.
-    answerField.isEnabled = !shown && !Settings.ankiMode
-    if !shown {
-      answerField.becomeFirstResponder()
-    } else {
-      answerField.resignFirstResponder()
+    unlockAnswerField()
+    answerField.isEnabled = !shown && !isAnkiModeActiveForCurrentTask
+    if updateFirstResponder {
+      if !shown, !isAnkiModeActiveForCurrentTask {
+        answerField.becomeFirstResponder()
+      } else {
+        answerField.resignFirstResponder()
+      }
     }
+
+    // There's no room for the chips while the subject block is shrunk.
+    chips.alpha = shown ? 0 : 1
 
     // Scale the text in the question label.
     let scale = shown ? 0.7 : 1.0
@@ -726,7 +1209,7 @@ class ReviewViewController: UIViewController, UITextFieldDelegate, SubjectDelega
     previousSubjectButton.alpha = shown ? 0.0 : 1.0
 
     // Change the foreground color of the answer field.
-    answerField.textColor = shown ? .systemRed : TKMStyle.Color.label
+    answerField.textColor = shown ? TKMStyle.Color.accent : TKMStyle.Color.label
 
     // Scroll to the top.
     subjectDetailsView
@@ -740,6 +1223,8 @@ class ReviewViewController: UIViewController, UITextFieldDelegate, SubjectDelega
                               context: UnsafeMutableRawPointer) {
     let ctx = Unmanaged<AnimationContext>.fromOpaque(context).takeRetainedValue()
 
+    isAnimatingSubjectDetailsView = false
+
     revealAnswerButton.isHidden = true
     if ctx.subjectDetailsViewShown {
       previousSubjectLabel?.isHidden = true
@@ -749,14 +1234,17 @@ class ReviewViewController: UIViewController, UITextFieldDelegate, SubjectDelega
       if ctx.cheats {
         addSynonymButton.isHidden = true
       }
-      answerField.becomeFirstResponder()
     }
+
+    // This makes sure taps are still processed and not ignored, even when the closing animation
+    // after a button press was not completed
+    if isAnkiModeActiveForCurrentTask, ankiModeCachedSubmit { submit() }
   }
 
   // MARK: - Previous subject button
 
   func animateLabelToPreviousSubjectButton(_ label: UILabel) {
-    guard let previousSubject = previousSubject else {
+    guard previousSubject != nil else {
       return
     }
 
@@ -765,15 +1253,13 @@ class ReviewViewController: UIViewController, UITextFieldDelegate, SubjectDelega
     label.bounds = labelBounds
     label.center = oldLabelCenter
 
-    let newButtonWidth =
-      kPreviousSubjectButtonPadding * 2 + labelBounds.size.width * kPreviousSubjectScale
-    let newButtonHeight =
-      kPreviousSubjectButtonPadding * 2 + labelBounds.size.height * kPreviousSubjectScale
-
-    var newGradient: [CGColor]!
-    TKMStyle.withTraitCollection(traitCollection) {
-      newGradient = TKMStyle.gradient(forSubject: previousSubject)
-    }
+    let scale = kPreviousSubjectFontSize / label.font.pointSize
+    let arrowWidth = previousSubjectArrow.intrinsicContentSize.width + kPreviousSubjectArrowSpacing
+    let newButtonWidth = kPreviousSubjectHorizontalPadding * 2 + arrowWidth +
+      labelBounds.size.width * scale
+    // At least as tall as the level chip it sits in line with.
+    let newButtonHeight = max(levelChip.intrinsicContentSize.height,
+                              kPreviousSubjectVerticalPadding * 2 + labelBounds.size.height * scale)
 
     view.layoutIfNeeded()
     UIView.animate(withDuration: kPreviousSubjectAnimationDuration,
@@ -781,8 +1267,7 @@ class ReviewViewController: UIViewController, UITextFieldDelegate, SubjectDelega
                    options: .curveEaseOut,
                    animations: {
                      label
-                       .transform = CGAffineTransform(scaleX: kPreviousSubjectScale,
-                                                      y: kPreviousSubjectScale)
+                       .transform = CGAffineTransform(scaleX: scale, y: scale)
 
                      label.translatesAutoresizingMaskIntoConstraints = false
                      let centerYConstraint =
@@ -800,15 +1285,14 @@ class ReviewViewController: UIViewController, UITextFieldDelegate, SubjectDelega
                                           toItem: self.previousSubjectButton,
                                           attribute: .centerX,
                                           multiplier: 1.0,
-                                          constant: 0)
+                                          constant: arrowWidth / 2)
                      self.view.addConstraints([centerXConstraint, centerYConstraint])
 
                      self.previousSubjectButtonWidthConstraint.constant = newButtonWidth
                      self.previousSubjectButtonHeightConstraint.constant = newButtonHeight
                      self.view.layoutIfNeeded()
 
-                     self.previousSubjectGradient.colors = newGradient
-                     self.previousSubjectGradient.frame = self.previousSubjectButton.bounds
+                     self.previousSubjectButton.layer.cornerRadius = newButtonHeight / 2
                      self.previousSubjectButton.alpha = 1.0
 
                      self.previousSubjectLabel?.transform = CGAffineTransform(scaleX: 0.01, y: 0.01)
@@ -820,19 +1304,47 @@ class ReviewViewController: UIViewController, UITextFieldDelegate, SubjectDelega
   }
 
   @IBAction func previousSubjectButtonPressed(_: Any) {
-    performSegue(withIdentifier: "subjectDetails", sender: previousSubject)
+    perform(segue: StoryboardSegue.Review.subjectDetails, sender: previousSubject)
   }
 
   // MARK: - Question label fonts
 
   func setCustomQuestionLabelFont(useCustomFont: Bool) {
-    let fontName = useCustomFont ? currentFontName! : normalFontName!
+    let fontName = useCustomFont ? currentFontName! : TKMStyle.japaneseFontName
     questionLabel.font = UIFont(name: fontName, size: questionLabelFontSize())
   }
 
   @objc func didShortPressQuestionLabel(_: UITapGestureRecognizer) {
     toggleFont()
-    if Settings.ankiMode { submit() }
+    if isAnkiModeActiveForCurrentTask {
+      if !isAnimatingSubjectDetailsView { submit() }
+      else { ankiModeCachedSubmit = true }
+    }
+  }
+
+  @objc func didTapAnswerArea(_ recognizer: UITapGestureRecognizer) {
+    if isAnkiModeActiveForCurrentTask {
+      // Ignore taps in the top portion of the screen (menu area)
+      let location = recognizer.location(in: view)
+      let topSafeArea = view.safeAreaInsets.top
+      if location.y < topSafeArea + 100 { // 100pt buffer for menu button area
+        return
+      }
+
+      // Ignore taps on interactive elements (previous subject button, audio buttons, etc.)
+      if let hitView = view.hitTest(location, with: nil), hitView !== view {
+        var current: UIView? = hitView
+        while let v = current, v !== view, v !== questionBackground {
+          if v is UIControl || v.gestureRecognizers?.isEmpty == false {
+            return
+          }
+          current = v.superview
+        }
+      }
+
+      if !isAnimatingSubjectDetailsView { submit() }
+      else { ankiModeCachedSubmit = true }
+    }
   }
 
   @objc func didSwipeQuestionLabel(_ sender: UISwipeGestureRecognizer) {
@@ -845,28 +1357,22 @@ class ReviewViewController: UIViewController, UITextFieldDelegate, SubjectDelega
 
   @objc func showNextCustomFont() {
     currentFontName = nextCustomFont(thatCanRenderText: session.activeSubject.japanese) ??
-      normalFontName
+      TKMStyle.japaneseFontName
     setCustomQuestionLabelFont(useCustomFont: true)
   }
 
   @objc func showPreviousCustomFont() {
     currentFontName = previousCustomFont(thatCanRenderText: session.activeSubject.japanese) ??
-      normalFontName
+      TKMStyle.japaneseFontName
     setCustomQuestionLabelFont(useCustomFont: true)
   }
 
   func questionLabelFontSize() -> CGFloat {
-    if UIDevice.current.userInterfaceIdiom == .pad {
-      return CGFloat(defaultFontSize * 2.5 * Double(Settings.fontSize))
-    } else {
-      return CGFloat(defaultFontSize * Double(Settings.fontSize))
-    }
+    TKMStyle.reviewSubjectFontSize(baseSize: CGFloat(defaultFontSize))
   }
 
   @objc func toggleFont() {
-    let useCustomFont =
-      questionLabel.font.familyName == TKMStyle
-        .japaneseFontLight(size: questionLabel.font.pointSize).familyName
+    let useCustomFont = questionLabel.font.fontName == TKMStyle.japaneseFontName
     setCustomQuestionLabelFont(useCustomFont: useCustomFont)
   }
 
@@ -874,6 +1380,13 @@ class ReviewViewController: UIViewController, UITextFieldDelegate, SubjectDelega
 
   @IBAction func menuButtonPressed(_: Any) {
     delegate.tappedMenuButton?(reviewViewController: self, menuButton: menuButton)
+  }
+
+  func quickSettingsChanged() {
+    waves.isHidden = !Settings.showWavesBackground
+    if subjectDetailsView.isHidden {
+      updateViewForCurrentTask(updateFirstResponder: false)
+    }
   }
 
   // MARK: - Wrapping up
@@ -886,6 +1399,13 @@ class ReviewViewController: UIViewController, UITextFieldDelegate, SubjectDelega
       session.wrappingUp = newValue
       wrapUpIcon.isHidden = !newValue
       wrapUpLabel.isHidden = !newValue
+      if newValue {
+        randomTask()
+      } else {
+        let remaining = Int(session.activeQueueLength + session.reviewQueueLength)
+        updateHeader(completed: session.reviewsCompleted,
+                     total: remaining + session.reviewsCompleted)
+      }
     }
   }
 
@@ -901,16 +1421,22 @@ class ReviewViewController: UIViewController, UITextFieldDelegate, SubjectDelega
                     options: .transitionCrossDissolve, animations: {
                       self.submitButton.setImage(newImage, for: .normal)
                     }, completion: nil)
-    } else {
-      submitButton.isEnabled = Settings.ankiMode || !text.isEmpty
     }
+    submitButton.isEnabled = Settings
+      .allowSkippingReviews || isAnkiModeActiveForCurrentTask || !text.isEmpty
   }
 
-  func textField(_: UITextField, shouldChangeCharactersIn _: NSRange,
+  func textField(_ field: UITextField, shouldChangeCharactersIn _: NSRange,
                  replacementString _: String) -> Bool {
+    if isShowingWrongAnswer {
+      return false
+    }
     DispatchQueue.main.async {
       self.answerFieldValueDidChange()
     }
+    let style = NSMutableParagraphStyle()
+    style.alignment = NSTextAlignment.center
+    field.typingAttributes = [.paragraphStyle: style]
     return true
   }
 
@@ -934,7 +1460,7 @@ class ReviewViewController: UIViewController, UITextFieldDelegate, SubjectDelega
       markAnswer(.AskAgainLater)
       return
     }
-    if !answerField.isEnabled, !Settings.ankiMode {
+    if !answerField.isEnabled || isShowingWrongAnswer, !isAnkiModeActiveForCurrentTask {
       if !subjectDetailsView.isHidden {
         subjectDetailsView.saveStudyMaterials()
       }
@@ -949,11 +1475,18 @@ class ReviewViewController: UIViewController, UITextFieldDelegate, SubjectDelega
     answerField.text = nil
     answerField.textColor = TKMStyle.Color.label
     answerField.isEnabled = true
+    unlockAnswerField()
     answerField.becomeFirstResponder()
   }
 
+  private func unlockAnswerField() {
+    isShowingWrongAnswer = false
+    answerField.tintColor = nil
+  }
+
   func submit() {
-    if Settings.ankiMode {
+    if isAnkiModeActiveForCurrentTask {
+      ankiModeCachedSubmit = false
       // Mark the answer incorrect to show the details. This can still be overriden.
       let answersRevealed = !subjectDetailsView.isHidden
       if !answersRevealed { markAnswer(.Incorrect) }
@@ -980,9 +1513,26 @@ class ReviewViewController: UIViewController, UITextFieldDelegate, SubjectDelega
       markAnswer(.Incorrect)
     case .OtherKanjiReading:
       shakeView(answerField)
-    case .ContainsInvalidCharacters:
+    case let .MismatchingOkurigana(ranges):
+      highlightAndShakeAnswer(ranges: ranges)
+    case let .ContainsInvalidCharacters(ranges):
+      highlightAndShakeAnswer(ranges: ranges)
+    case .IsReadingButWantMeaning:
       shakeView(answerField)
+
+      // The user knows the reading so mark it correct if they haven't done it yet.
+      session.activeTask.answeredReading = true
     }
+  }
+
+  func highlightAndShakeAnswer(ranges: [NSRange]) {
+    let text = NSMutableAttributedString(string: answerField.text!)
+    for range in ranges {
+      text.addAttribute(.foregroundColor, value: TKMStyle.Color.accent, range: range)
+    }
+    answerField.attributedText = text
+
+    shakeView(answerField)
   }
 
   func shakeView(_ view: UIView) {
@@ -1008,14 +1558,28 @@ class ReviewViewController: UIViewController, UITextFieldDelegate, SubjectDelega
       hapticGenerator.impactOccurred()
       hapticGenerator.prepare()
     }
+    if result == .Exclude {
+      // Take the task out of the queue
+      session.excludeTask()
+      randomTask()
+      return
+    }
 
     // Mark the task.
-    let marked = session.markAnswer(result)
+    var marked = session.markAnswer(result, isPracticeSession: isPracticeSession)
 
     // Show a new task if it was correct.
     if result != .Incorrect {
-      if Settings.playAudioAutomatically, session.activeTaskType == .reading,
+      if !marked.subjectFinished,
+         session.activeAssignment.subjectType != .radical, // or kana mode?
+         isAnkiModeActiveForCurrentTask,
+         Settings.ankiModeCombineReadingMeaning {
+        marked = session.markOtherHalfCorrect(isPracticeSession: isPracticeSession)
+      }
+
+      if Settings.playAudioAutomatically,
          let subject = session.activeSubject,
+         session.activeTaskType == .reading || subject.readings.isEmpty,
          subject.hasVocabulary, !subject.vocabulary.audio.isEmpty {
         services.audio.play(subjectID: subject.id, delegate: nil)
       }
@@ -1030,8 +1594,9 @@ class ReviewViewController: UIViewController, UITextFieldDelegate, SubjectDelega
         // We must start the success animations *after* all the UI elements have been moved to their
         // new locations by randomTask(), so that, for example, the success sparkles animate from
         // the final position of the answerField, not the original position.
-        SuccessAnimation.run(answerField: answerField, doneLabel: doneLabel,
-                             srsLevelLabel: levelLabel, isSubjectFinished: marked.subjectFinished,
+        SuccessAnimation.run(answerField: answerField, plusOneLabel: headerProgressLabel,
+                             container: view, srsLevelLabel: levelLabel,
+                             isSubjectFinished: marked.subjectFinished,
                              didLevelUp: marked.didLevelUp, newSrsStage: marked.newSrsStage)
       }
 
@@ -1042,12 +1607,13 @@ class ReviewViewController: UIViewController, UITextFieldDelegate, SubjectDelega
     }
 
     // Otherwise show the correct answer.
-    if !Settings.showAnswerImmediately, !Settings.ankiMode {
+    if !Settings.showAnswerImmediately, !isAnkiModeActiveForCurrentTask {
       revealAnswerButton.isHidden = false
+      isShowingWrongAnswer = true
+      answerField.tintColor = .clear
       UIView.animate(withDuration: animationDuration,
                      animations: {
-                       self.answerField.textColor = .systemRed
-                       self.answerField.isEnabled = false
+                       self.answerField.textColor = TKMStyle.Color.accent
                        self.revealAnswerButton.alpha = 1.0
                        self.submitButton.setImage(self.forwardArrowImage, for: .normal)
                      })
@@ -1063,50 +1629,107 @@ class ReviewViewController: UIViewController, UITextFieldDelegate, SubjectDelega
                               assignment: session.activeAssignment, task: task)
 
     let setupContextFunc = { (ctx: AnimationContext) in
-      if self.questionLabel.font.familyName != self.normalFontName {
+      if self.questionLabel.font.fontName != TKMStyle.japaneseFontName {
         ctx.addFadingLabel(original: self.questionLabel)
-        self.questionLabel
-          .font = UIFont(name: self.normalFontName, size: self.questionLabelFontSize())
+        self.questionLabel.font = UIFont(name: TKMStyle.japaneseFontName,
+                                         size: self.questionLabelFontSize())
       }
     }
-    animateSubjectDetailsView(shown: true, setupContextFunc: setupContextFunc)
+    animateSubjectDetailsView(shown: true, setupContextFunc: setupContextFunc,
+                              updateFirstResponder: true)
   }
 
   // MARK: - Ignoring incorrect answers
 
   @IBAction func addSynonymButtonPressed(_: Any) {
-    let c = UIAlertController(title: "Ignore incorrect answer?",
-                              message:
-                              "Don't cheat!  Only use this if you promise you " +
-                                "knew the correct answer.",
-                              preferredStyle: .actionSheet)
-    c.popoverPresentationController?.sourceView = addSynonymButton
-    c.popoverPresentationController?.sourceRect = addSynonymButton.bounds
+    var actions: [BottomSheetAction] = []
 
-    c.addAction(UIAlertAction(title: "My answer was correct",
-                              style: .default,
-                              handler: { _ in self.markCorrect() }))
-    if Settings.ankiMode {
-      c.addAction(UIAlertAction(title: "My answer was incorrect",
-                                style: .default,
-                                handler: { _ in self.markIncorrect() }))
+    actions.append(BottomSheetAction(title: "My answer was correct") { [weak self] in
+      self?.markCorrect()
+    })
+
+    if isAnkiModeActiveForCurrentTask {
+      actions.append(BottomSheetAction(title: "My answer was incorrect") { [weak self] in
+        self?.markIncorrect()
+      })
     }
-    c.addAction(UIAlertAction(title: "Ask again later",
-                              style: .default,
-                              handler: { _ in self.askAgain() }))
+
+    actions.append(BottomSheetAction(title: "Ask again later") { [weak self] in
+      self?.askAgain()
+    })
+
+    if session.activeSubject.subjectType == .vocabulary && Settings.allowExcludeItems {
+      actions.append(BottomSheetAction(title: "Exclude this item") { [weak self] in
+        self?.exclude()
+      })
+    }
 
     if session.activeTaskType == .meaning {
-      c.addAction(UIAlertAction(title: "Add synonym",
-                                style: .default,
-                                handler: { _ in self.addSynonym() }))
+      actions.append(BottomSheetAction(title: "Add synonym") { [weak self] in
+        self?.addSynonym()
+      })
     }
 
-    c.addAction(UIAlertAction(title: "Cancel", style: .cancel, handler: nil))
-    present(c, animated: true, completion: nil)
+    let dialogTitle = isAnkiModeActiveForCurrentTask ? nil : "Ignore incorrect answer?"
+    let dialogMessage = isAnkiModeActiveForCurrentTask ? nil :
+      "Don't cheat!  Only use this if you promise you knew the correct answer."
+
+    // Use custom bottom sheet on iPhone, standard action sheet on iPad
+    if traitCollection.userInterfaceIdiom == .pad {
+      let c = UIAlertController(title: dialogTitle, message: dialogMessage,
+                                preferredStyle: .actionSheet)
+      if let popover = c.popoverPresentationController {
+        popover.sourceView = answerField
+        popover.sourceRect = CGRect(x: answerField.bounds.midX, y: answerField.bounds.maxY,
+                                    width: 0, height: 0)
+        popover.permittedArrowDirections = .up
+      }
+
+      for action in actions {
+        let style: UIAlertAction.Style
+        switch action.style {
+        case .default: style = .default
+        case .destructive: style = .destructive
+        case .cancel: style = .cancel
+        }
+        c.addAction(UIAlertAction(title: action.title, style: style) { _ in
+          action.handler?()
+        })
+      }
+      c.addAction(UIAlertAction(title: "Cancel", style: .cancel, handler: nil))
+      present(c, animated: true, completion: nil)
+    } else {
+      let sheet = BottomSheetViewController(title: dialogTitle, message: dialogMessage,
+                                            actions: actions)
+      present(sheet, animated: false, completion: nil)
+    }
   }
 
   @objc func markCorrect() {
     markAnswer(.OverrideAnswerCorrect)
+  }
+
+  // ⌘C copies the selected text if the user has selected something in the subject details view,
+  // otherwise it marks the answer correct.
+  @objc func commandCPressed() {
+    if let textView = selectedTextView(in: subjectDetailsView) {
+      textView.copy(nil)
+    } else {
+      markCorrect()
+    }
+  }
+
+  private func selectedTextView(in view: UIView) -> UITextView? {
+    if let textView = view as? UITextView, textView.isSelectable,
+       textView.selectedRange.length > 0 {
+      return textView
+    }
+    for subview in view.subviews {
+      if let textView = selectedTextView(in: subview) {
+        return textView
+      }
+    }
+    return nil
   }
 
   @objc func markIncorrect() {
@@ -1115,6 +1738,11 @@ class ReviewViewController: UIViewController, UITextFieldDelegate, SubjectDelega
 
   @objc func askAgain() {
     markAnswer(.AskAgainLater)
+  }
+
+  @objc func exclude() {
+    session.setExclude(true)
+    markAnswer(.Exclude)
   }
 
   @objc func addSynonym() {
@@ -1134,7 +1762,7 @@ class ReviewViewController: UIViewController, UITextFieldDelegate, SubjectDelega
   // MARK: - SubjectDelegate
 
   func didTapSubject(_ subject: TKMSubject) {
-    performSegue(withIdentifier: "subjectDetails", sender: subject)
+    perform(segue: StoryboardSegue.Review.subjectDetails, sender: subject)
   }
 
   // MARK: - Keyboard navigation
@@ -1154,14 +1782,18 @@ class ReviewViewController: UIViewController, UITextFieldDelegate, SubjectDelega
                                           discoverabilityTitle: "Continue")
     var keyCommands: [UIKeyCommand] = []
 
-    if !answerField.isEnabled, subjectDetailsView.isHidden {
+    if !answerField.isEnabled || isShowingWrongAnswer, subjectDetailsView.isHidden {
       // Continue when a wrong answer has been entered but the subject details view is hidden.
-      keyCommands.append(contentsOf: [UIKeyCommand(input: "\u{8}",
-                                                   modifierFlags: [],
-                                                   action: #selector(backspaceKeyPressed),
-                                                   discoverabilityTitle: "Clear wrong answer"),
-                                      keyboardEnter,
-                                      numericKeyPadEnter])
+      let clearWrongAnswer = UIKeyCommand(input: "\u{8}",
+                                          modifierFlags: [],
+                                          action: #selector(backspaceKeyPressed),
+                                          discoverabilityTitle: "Clear wrong answer")
+      // The answer field keeps focus here, and a focused text field gets keys before key commands.
+      clearWrongAnswer.wantsPriorityOverSystemBehavior = true
+      keyCommands.append(clearWrongAnswer)
+      if !answerField.isFirstResponder {
+        keyCommands.append(contentsOf: [keyboardEnter, numericKeyPadEnter])
+      }
     }
 
     if !subjectDetailsView.isHidden {
@@ -1178,7 +1810,7 @@ class ReviewViewController: UIViewController, UITextFieldDelegate, SubjectDelega
                                                    discoverabilityTitle: "Ask again later"),
                                       UIKeyCommand(input: "c",
                                                    modifierFlags: [.command],
-                                                   action: #selector(markCorrect),
+                                                   action: #selector(commandCPressed),
                                                    discoverabilityTitle: "Mark correct"),
                                       UIKeyCommand(input: "c",
                                                    modifierFlags: [.control],
@@ -1198,10 +1830,13 @@ class ReviewViewController: UIViewController, UITextFieldDelegate, SubjectDelega
                                       numericKeyPadEnter])
     } else {
       if !revealAnswerButton.isHidden {
-        keyCommands.append(UIKeyCommand(input: "f",
+        let revealAnswer = UIKeyCommand(input: "f",
                                         modifierFlags: [],
                                         action: #selector(revealAnswerButtonPressed),
-                                        discoverabilityTitle: "Reveal answer"))
+                                        discoverabilityTitle: "Reveal answer")
+        // Needs priority for the same reason as backspace above.
+        revealAnswer.wantsPriorityOverSystemBehavior = true
+        keyCommands.append(revealAnswer)
       }
     }
 

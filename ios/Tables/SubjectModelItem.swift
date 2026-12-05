@@ -1,4 +1,4 @@
-// Copyright 2023 David Sansome
+// Copyright David Sansome
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -15,7 +15,7 @@
 import Foundation
 import WaniKaniAPI
 
-class SubjectModelItem: NSObject, TKMModelItem {
+class SubjectModelItem: TableModelItem {
   let subject: TKMSubject
   let readingWrong: Bool
   let meaningWrong: Bool
@@ -24,8 +24,10 @@ class SubjectModelItem: NSObject, TKMModelItem {
   var assignment: TKMAssignment?
   var showLevelNumber = true
   var showAnswers = true
-  var showRemaining = false
   var gradientColors: [Any]?
+  // Draw the subject in a small coloured tile on a plain card row, instead of filling the whole
+  // row with the subject's colour.
+  var showsTile = false
 
   init(subject: TKMSubject, delegate: SubjectDelegate, assignment: TKMAssignment? = nil,
        readingWrong: Bool = false, meaningWrong: Bool = false) {
@@ -36,16 +38,24 @@ class SubjectModelItem: NSObject, TKMModelItem {
     self.meaningWrong = meaningWrong
   }
 
-  func cellNibName() -> String! {
-    "SubjectModelItem"
+  var cellFactory: TableModelCellFactory {
+    .fromInterfaceBuilder(nibName: "SubjectModelItem")
   }
 }
 
 private let kJapaneseTextImageSize: CGFloat = 26.0
-private let kFontSize: CGFloat = 14.0
+private let kFontSize: CGFloat = UIFontMetrics.default.scaledValue(for: 14.0)
+// How far a subject's tile reaches past its text.
+private let kTilePadding = CGSize(width: 8, height: 6)
 
-class SubjectModelView: TKMModelCell {
+class SubjectModelView: TableModelCell {
+  @TypedModelItem var item: SubjectModelItem
+
   private weak var gradient: CAGradientLayer?
+  private let tile = UIView()
+  private let readingRow = UIStackView()
+  private let readingSpacer = UIView()
+  private let levelPill = PillLabel()
 
   @IBOutlet var levelLabel: UILabel!
   @IBOutlet var subjectLabel: UILabel!
@@ -53,104 +63,135 @@ class SubjectModelView: TKMModelCell {
   @IBOutlet var meaningLabel: UILabel!
   @IBOutlet var answerStack: UIStackView!
 
+  @IBOutlet var levelLabelWidthConstraint: NSLayoutConstraint!
+
   required init?(coder: NSCoder) {
     super.init(coder: coder)
     let gradientLayer = CAGradientLayer()
     gradient = gradientLayer
-    contentView.layer.insertSublayer(gradientLayer, at: 0)
+    layer.insertSublayer(gradientLayer, at: 0)
+    tile.layer.cornerRadius = 10
+    tile.layer.cornerCurve = .continuous
+  }
+
+  override func awakeFromNib() {
+    super.awakeFromNib()
+    // A long meaning is truncated rather than squashing the subject, whose tile is sized from it.
+    subjectLabel.setContentCompressionResistancePriority(.required, for: .horizontal)
+
+    // The tile follows the subject's text as it changes when the cell is reused, and is at least
+    // square so a single character doesn't get a narrow one.
+    tile.translatesAutoresizingMaskIntoConstraints = false
+    tile.isUserInteractionEnabled = false
+    contentView.insertSubview(tile, at: 0)
+    let tileWidth = tile.widthAnchor.constraint(equalTo: subjectLabel.widthAnchor,
+                                                constant: kTilePadding.width * 2)
+    tileWidth.priority = .defaultHigh
+    NSLayoutConstraint.activate([
+      tile.centerXAnchor.constraint(equalTo: subjectLabel.centerXAnchor),
+      tile.centerYAnchor.constraint(equalTo: subjectLabel.centerYAnchor),
+      tile.heightAnchor.constraint(equalTo: subjectLabel.heightAnchor,
+                                   constant: kTilePadding.height * 2),
+      tile.widthAnchor.constraint(greaterThanOrEqualTo: tile.heightAnchor),
+      tileWidth,
+    ])
+
+    levelPill.font = UIFont
+      .monospacedDigitSystemFont(ofSize: UIFontMetrics.default.scaledValue(for: 10.5),
+                                 weight: .bold)
+    levelPill.insets = UIEdgeInsets(top: 2, left: 6, bottom: 2, right: 6)
+    levelPill.textColor = TKMStyle.Color.grey33
+    levelPill.backgroundColor = .clear
+    levelPill.layer.borderWidth = 1
+    levelPill.setContentHuggingPriority(.required, for: .horizontal)
+    levelPill.setContentCompressionResistancePriority(.required, for: .horizontal)
+    levelPill.setContentHuggingPriority(.required, for: .vertical)
+    levelPill.setContentCompressionResistancePriority(.required, for: .vertical)
+
+    // Keeps the pill trailing-aligned even when readingLabel is hidden (e.g. no reading).
+    readingSpacer.setContentHuggingPriority(.fittingSizeLevel, for: .horizontal)
+    readingSpacer.setContentCompressionResistancePriority(.fittingSizeLevel, for: .horizontal)
+    // Truncate long readings before shrinking the level pill.
+    readingLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+
+    readingRow.axis = .horizontal
+    readingRow.alignment = .center
+    readingRow.spacing = 6
+
+    answerStack.removeArrangedSubview(readingLabel)
+    readingRow.addArrangedSubview(readingSpacer)
+    readingRow.addArrangedSubview(readingLabel)
+    readingRow.addArrangedSubview(levelPill)
+    answerStack.insertArrangedSubview(readingRow, at: 0)
   }
 
   override func layoutSubviews() {
     super.layoutSubviews()
-    gradient?.frame = contentView.bounds
+    gradient?.frame = bounds
+
+    // Make sure the level label is wide enough for two digits, even when the system
+    // font is larger than normal.
+    let minLevelLabelWidth = UIFontMetrics.default.scaledValue(for: 24.0)
+    levelLabelWidthConstraint.constant = max(levelLabelWidthConstraint.constant,
+                                             minLevelLabelWidth)
   }
 
   // MARK: - TKMModelCell
 
-  override func update(with item: TKMModelItem!) {
-    super.update(with: item)
-    guard let item = item as? SubjectModelItem else {
-      return
-    }
+  override func update() {
     setShowAnswers(item.showAnswers, animated: false)
 
-    levelLabel.isHidden = !item.showLevelNumber
+    levelLabel.isHidden = !item.showLevelNumber || item.showsTile
+    let showLevelPill = item.showLevelNumber && item.showsTile
+    levelPill.isHidden = !showLevelPill
     if item.showLevelNumber {
       levelLabel.text = "\(item.subject.level)"
+      levelPill.text = "Lv \(item.subject.level)"
+      levelPill.accessibilityLabel = "Level \(item.subject.level)"
     }
+    answerStack.spacing = showLevelPill ? 2 : 0
     updateGradient()
+    // The tile reaches past the subject, so leave room for it before the answers.
+    (subjectLabel.superview as? UIStackView)?
+      .setCustomSpacing(item.showsTile ? kTilePadding.width * 2 : 0, after: subjectLabel)
+    // Tile rows have ink text on the card; full-colour rows have white text.
+    let secondaryText = item.showsTile ? TKMStyle.Color.grey33 : .white
+    levelLabel.textColor = secondaryText
+    readingLabel.textColor = secondaryText
+    meaningLabel.textColor = item.showsTile ? TKMStyle.Color.label : .white
 
-    subjectLabel.font = TKMStyle.japaneseFont(size: subjectLabel.font.pointSize)
-    subjectLabel.attributedText = item.subject.japaneseText(imageSize: kJapaneseTextImageSize)
+    subjectLabel.font = UIFont(name: TKMStyle.japaneseFontName, size: subjectLabel.font.pointSize)
+    subjectLabel.attributedText = japaneseText(item.subject, imageSize: kJapaneseTextImageSize)
 
-    if item.showRemaining {
-      if let assignment = item.assignment, assignment.isReviewStage {
-        readingLabel.isHidden = false
-        readingLabel.text = formattedInterval(until: assignment.reviewDate!, label: "Review")
-        meaningLabel.isHidden = false
-        meaningLabel
-          .text = formattedInterval(until: assignment.guruDate(subject: item.subject)!,
-                                    label: "Guru")
-      } else if let assignment = item.assignment, assignment.isLessonStage {
-        readingLabel.isHidden = false
-        readingLabel.text = formattedInterval(until: assignment.guruDate(subject: item.subject)!,
-                                              label: "Guru")
-        meaningLabel.isHidden = true
-      } else {
-        readingLabel.isHidden = true
-        meaningLabel.isHidden = true
-      }
-
-      readingLabel.font = UIFont.systemFont(ofSize: kFontSize)
-      meaningLabel.font = UIFont.systemFont(ofSize: kFontSize)
-    } else {
-      switch item.subject.subjectType {
-      case .radical:
-        readingLabel.isHidden = true
-        meaningLabel.text = item.subject
-          .commaSeparatedMeanings(showOldMnemonic: Settings.showOldMnemonic)
-      case .kanji:
-        readingLabel.isHidden = false
-        readingLabel.text = item.subject.commaSeparatedPrimaryReadings
-        meaningLabel.text = item.subject
-          .commaSeparatedMeanings(showOldMnemonic: Settings.showOldMnemonic)
-      case .vocabulary:
-        readingLabel.isHidden = false
-        readingLabel.text = item.subject.commaSeparatedReadings
-        meaningLabel.text = item.subject
-          .commaSeparatedMeanings(showOldMnemonic: Settings.showOldMnemonic)
-      default:
-        break
-      }
+    switch item.subject.subjectType {
+    case .radical:
+      readingLabel.isHidden = true
+      meaningLabel.text = item.subject
+        .commaSeparatedMeanings(showOldMnemonic: Settings.showOldMnemonic)
+    case .kanji:
+      readingLabel.isHidden = false
+      readingLabel.text = item.subject.commaSeparatedPrimaryReadings
+      meaningLabel.text = item.subject
+        .commaSeparatedMeanings(showOldMnemonic: Settings.showOldMnemonic)
+    case .vocabulary:
+      readingLabel.isHidden = item.subject.readings.isEmpty
+      meaningLabel.isHidden = item.subject.meanings.isEmpty
+      readingLabel.text = item.subject.commaSeparatedReadings
+      meaningLabel.text = item.subject
+        .commaSeparatedMeanings(showOldMnemonic: Settings.showOldMnemonic)
+    default:
+      break
     }
 
-    readingLabel.font = item.readingWrong ? TKMStyle.japaneseFontBold(size: kFontSize)
-      : TKMStyle.japaneseFont(size: kFontSize)
+    readingRow.isHidden = readingLabel.isHidden && levelPill.isHidden
+
+    readingLabel.font = item.readingWrong ? UIFont(name: TKMStyle.japaneseFontNameBold,
+                                                   size: kFontSize)
+      : UIFont(name: TKMStyle.japaneseFontName, size: kFontSize)
     meaningLabel.font = item.meaningWrong ? UIFont.systemFont(ofSize: kFontSize, weight: .bold)
       : UIFont.systemFont(ofSize: kFontSize)
   }
 
-  private func formattedInterval(until toDate: Date, label: String) -> String {
-    if Date().compare(toDate) == .orderedDescending {
-      return "\(label) available"
-    }
-
-    let formatter = DateComponentsFormatter()
-    formatter.unitsStyle = .abbreviated
-
-    var components = Calendar.current.dateComponents([.day, .hour, .minute], from: Date(),
-                                                     to: toDate)
-
-    // Only show minutes after there are no hours left.
-    if components.hour ?? 0 > 0 {
-      components.minute = 0
-    }
-
-    let interval = formatter.string(from: components)!
-    return "\(label) in \(interval)"
-  }
-
-  @objc
   func setShowAnswers(_ value: Bool, animated: Bool) {
     if !animated {
       answerStack.isHidden = !value
@@ -179,24 +220,30 @@ class SubjectModelView: TKMModelCell {
   }
 
   override func didSelect() {
-    if let item = item as? SubjectModelItem {
-      item.delegate?.didTapSubject(item.subject)
-    }
+    item.delegate?.didTapSubject(item.subject)
   }
 
   // MARK: - UITraitEnvironment
 
   override func traitCollectionDidChange(_: UITraitCollection?) {
+    if super.baseItem == nil {
+      return
+    }
     updateGradient()
   }
 
   private func updateGradient() {
-    if let item = item as? SubjectModelItem {
-      if let itemGradientColors = item.gradientColors {
-        gradient?.colors = itemGradientColors
-      } else {
-        gradient?.colors = TKMStyle.gradient(forSubject: item.subject)
-      }
+    let colors = item.gradientColors ?? TKMStyle.gradient(forSubject: item.subject)
+    if item.showsTile {
+      gradient?.isHidden = true
+      tile.isHidden = false
+      tile.backgroundColor = UIColor(cgColor: colors.first as! CGColor)
+      levelPill.layer.borderColor = TKMStyle.Color.grey80
+        .resolvedColor(with: traitCollection).cgColor
+    } else {
+      gradient?.isHidden = false
+      tile.isHidden = true
+      gradient?.colors = colors
     }
   }
 }

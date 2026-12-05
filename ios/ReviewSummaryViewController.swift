@@ -1,4 +1,4 @@
-// Copyright 2022 David Sansome
+// Copyright David Sansome
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -36,33 +36,32 @@ class ReviewSummaryViewController: UITableViewController, SubjectDelegate {
     let model = MutableTableModel(tableView: tableView)
 
     // Summary section.
-    var summaryText: String
-    if items.isEmpty {
-      summaryText = "0%"
-    } else {
-      summaryText =
-        "\(Int(Double(correct) / Double(items.count) * 100.0))% (\(correct)/\(items.count))"
-    }
-    model.add(section: "Summary")
-    model.add(BasicModelItem(style: .value1, title: "Correct answers", subtitle: summaryText))
+    model.addSection()
+    model.add(SessionCompleteItem(correct: correct, total: items.count))
 
     // Add a section for each level.
-    let incorrectItemLevels = incorrectItemsByLevel.keys.sorted { (a, b) -> Bool in
+    let incorrectItemLevels = incorrectItemsByLevel.keys.sorted { a, b -> Bool in
       b < a
     }
     for level in incorrectItemLevels {
       if level == currentLevel {
-        model.add(section: "Current level (\(level))")
+        model.add(section: "Missed · current level (\(level))")
       } else {
-        model.add(section: "Level \(level)")
+        model.add(section: "Missed · level \(level)")
       }
 
       for item in incorrectItemsByLevel[level]! {
-        if let subject = services.localCachingClient.getSubject(id: item.assignment.subjectID) {
-          model.add(SubjectModelItem(subject: subject, delegate: self, assignment: nil,
-                                     readingWrong: item.answer.readingWrong,
-                                     meaningWrong: item.answer.meaningWrong))
+        var subject = item.subject
+        if subject == nil {
+          subject = services.localCachingClient.getSubject(id: item.assignment.subjectID)
         }
+        guard let subject = subject else {
+          continue
+        }
+
+        model.add(SubjectModelItem(subject: subject, delegate: self, assignment: nil,
+                                   readingWrong: item.answer.readingWrong,
+                                   meaningWrong: item.answer.meaningWrong))
       }
     }
     self.model = model
@@ -93,11 +92,9 @@ class ReviewSummaryViewController: UITableViewController, SubjectDelegate {
   // MARK: - SubjectDelegate
 
   func didTapSubject(_ subject: TKMSubject) {
-    if let vc = storyboard?
-      .instantiateViewController(withIdentifier: "subjectDetailsViewController") as? SubjectDetailsViewController {
-      vc.setup(services: services, subject: subject, showHints: false, hideBackButton: false,
-               index: 0)
-      navigationController?.pushViewController(vc, animated: true)
-    }
+    let vc = StoryboardScene.SubjectDetails.initialScene.instantiate()
+    vc.setup(services: services, subject: subject, showHints: false, hideBackButton: false,
+             index: 0)
+    navigationController?.pushViewController(vc, animated: true)
   }
 }

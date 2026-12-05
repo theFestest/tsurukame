@@ -1,4 +1,4 @@
-// Copyright 2023 David Sansome
+// Copyright David Sansome
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -39,9 +39,7 @@ import WaniKaniAPI
   @objc(TKMScreenshotter)
   @objcMembers
   class Screenshotter: NSObject {
-    static let isActive: Bool = {
-      UserDefaults.standard.bool(forKey: "FASTLANE_SNAPSHOT")
-    }()
+    static let isActive: Bool = UserDefaults.standard.bool(forKey: "FASTLANE_SNAPSHOT")
 
     class func setUp() {
       if isActive {
@@ -53,7 +51,7 @@ import WaniKaniAPI
           // Pretend there's a logged in user.
           Settings.userApiToken = "dummy"
           Settings.userEmailAddress = "dummy"
-          Settings.showSRSLevelIndicator = true
+          Settings.srsLevelIndicatorStyle = .bubble
         }
       }
     }
@@ -1239,17 +1237,37 @@ import WaniKaniAPI
 
     private func createComposition(_ source: Int...) -> [ReviewComposition] {
       var composition: [ReviewComposition] = []
-      for reviews in source {
+      for (index, reviews) in source.enumerated() {
+        let apprentice = (reviews * 45 + 50) / 100
+        let guru = (reviews * 28 + 50) / 100
+        let master = (reviews * 16 + 50) / 100
+        let remaining = reviews - apprentice - guru - master
+        let enlightened = max(0, remaining)
+        let adjApprentice = remaining < 0 ? max(0, apprentice + remaining) : apprentice
+
+        let radical = index % 3 == 0 ? min(reviews, max(0, reviews / 10)) : 0
+        let kanji = (reviews - radical) * 35 / 100
+        let vocab = reviews - radical - kanji
+
         composition.append(ReviewComposition(availableReviews: reviews,
-                                             countByType: [.radical: reviews],
-                                             countByCategory: [.apprentice: 0]))
+                                             countByType: [
+                                               .radical: radical,
+                                               .kanji: kanji,
+                                               .vocabulary: vocab,
+                                             ],
+                                             countByCategory: [
+                                               .apprentice: adjApprentice,
+                                               .guru: guru,
+                                               .master: master,
+                                               .enlightened: enlightened,
+                                             ]))
       }
       return composition
     }
 
     override func updateAvailableSubjects() -> (Int, [ReviewComposition]) {
-      return (10, createComposition(4, 14, 8, 2, 1, 12, 42, 17, 9, 2, 0, 2, 17, 0, 0, 6, 0, 0, 0, 0,
-                                    4, 11, 0, 8, 6))
+      (10, createComposition(4, 14, 8, 2, 1, 12, 42, 17, 9, 2, 0, 2, 17, 0, 0, 6, 0, 0, 0, 0,
+                             4, 11, 0, 8, 6))
     }
 
     override func updateGuruKanjiCount() -> Int {

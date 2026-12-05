@@ -1,4 +1,4 @@
-// Copyright 2021 David Sansome
+// Copyright David Sansome
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -16,13 +16,14 @@ import Accelerate
 import Foundation
 import WaniKaniAPI
 
-private let kBlurKernelSize: UInt32 = 19
+private let kBlurKernelSize: CGFloat = 19
 private let kBlurAlpha: CGFloat = 0.75
 private let kRevealDuration: TimeInterval = 0.2
 
 class ContextSentenceModelItem: AttributedModelItem {
   let japaneseText: NSAttributedString
   let englishText: NSAttributedString
+  var blurred = Settings.blurContextSentences
 
   init(_ sentence: TKMVocabulary.Sentence,
        highlightSubject: TKMSubject,
@@ -42,7 +43,7 @@ class ContextSentenceModelItem: AttributedModelItem {
     text = text.replaceFontSize(fontSize)
 
     // Now build the two parts individually so we can render them separately.  For the English text
-    // we render to Japanese text on top in a transparent color so the English text is positioned
+    // we render the Japanese text on top in a transparent color so the English text is positioned
     // properly.
     let english = NSMutableAttributedString()
     english.append(NSAttributedString(string: sentence.japanese,
@@ -56,12 +57,14 @@ class ContextSentenceModelItem: AttributedModelItem {
     super.init(text: text)
   }
 
-  override func cellClass() -> AnyClass! {
-    ContextSentenceModelCell.self
+  override var cellFactory: TableModelCellFactory {
+    .fromDefaultConstructor(cellClass: ContextSentenceModelCell.self)
   }
 }
 
 private class ContextSentenceModelCell: AttributedModelCell {
+  @TypedModelItem var contextSentenceItem: ContextSentenceModelItem
+
   var blurredOverlay: UIView!
 
   override init(style: UITableViewCell.CellStyle, reuseIdentifier: String?) {
@@ -71,15 +74,16 @@ private class ContextSentenceModelCell: AttributedModelCell {
     contentView.addSubview(blurredOverlay)
   }
 
-  override func update(with baseItem: TKMModelItem!) {
-    super.update(with: baseItem)
-    blurredOverlay.alpha = 1
+  override func update() {
+    super.update()
+
+    blurredOverlay.alpha = contextSentenceItem.blurred ? 1 : 0
   }
 
   override func layoutSubviews() {
     super.layoutSubviews()
+    guard let contextSentenceItem = $contextSentenceItem else { return }
 
-    let item = self.item as! ContextSentenceModelItem
     let rect = contentView.bounds
     let size = rect.size
 
@@ -90,16 +94,28 @@ private class ContextSentenceModelCell: AttributedModelCell {
       TKMStyle.Color.cellBackground.setFill()
       UIRectFill(rect)
       englishCtx.setAlpha(kBlurAlpha)
-      item.englishText.draw(with: textView.frame, options: .usesLineFragmentOrigin, context: nil)
+      // draw the full attributed string as displayed by the text view with Japanese as clear text
+      let mut = NSMutableAttributedString(attributedString: textView.attributedText)
+      mut.addAttribute(NSAttributedString.Key.foregroundColor, value: UIColor.clear,
+                       range: NSRange(location: 0,
+                                      length: contextSentenceItem.japaneseText.length))
+      mut.draw(in: textView.frame)
     }
 
     // Blur the english text.
+    // The kernel size must be odd.
+    var kernelSize = UInt32(UIFontMetrics.default.scaledValue(for: kBlurKernelSize))
+    if kernelSize.isMultiple(of: 2) {
+      kernelSize += 1
+    }
+
     let blurredCtx = CGContext.screenBitmap(size: size, screen: window!.screen)
-    englishCtx.blur(to: blurredCtx, kernelSize: kBlurKernelSize)
+    englishCtx.blur(to: blurredCtx, kernelSize: kernelSize)
 
     // Render the Japanese text on top of the result.
     blurredCtx.with {
-      item.japaneseText.draw(with: textView.frame, options: .usesLineFragmentOrigin, context: nil)
+      contextSentenceItem.japaneseText.draw(with: textView.frame, options: .usesLineFragmentOrigin,
+                                            context: nil)
     }
 
     // Position the overlay and set its contents to the image we just rendered.
@@ -108,6 +124,7 @@ private class ContextSentenceModelCell: AttributedModelCell {
   }
 
   override func didSelect() {
+    contextSentenceItem.blurred = false
     UIView.animate(withDuration: kRevealDuration) {
       self.blurredOverlay.alpha = 0
     }

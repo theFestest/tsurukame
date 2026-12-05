@@ -1,4 +1,4 @@
-// Copyright 2022 David Sansome
+// Copyright David Sansome
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -15,7 +15,7 @@
 import Foundation
 import UIKit
 
-class SettingsViewController: UITableViewController, TKMViewController {
+class SettingsViewController: SettingsTableViewController, TKMViewController {
   private var services: TKMServices!
   private var model: TableModel?
   private var versionIndexPath: IndexPath?
@@ -40,26 +40,32 @@ class SettingsViewController: UITableViewController, TKMViewController {
   private func rerender() {
     let model = MutableTableModel(tableView: tableView, delegate: self)
 
+    if let user = services.localCachingClient.getUserInfo() {
+      model.addSection()
+      model.add(SettingsAccountItem(username: user.username, level: Int(user.level),
+                                    imageURL: currentUserProfileImageURL()))
+    }
+
     model.add(section: "Settings")
     model.add(BasicModelItem(style: .default,
                              title: "Appearance & Notifications",
                              accessoryType: .disclosureIndicator) { [unowned self] in
-        self.performSegue(withIdentifier: "appSettings", sender: self)
+        self.perform(segue: StoryboardSegue.Settings.appSettings, sender: self)
       })
     model.add(BasicModelItem(style: .default,
                              title: "Lessons",
                              accessoryType: .disclosureIndicator) { [unowned self] in
-        self.performSegue(withIdentifier: "lessonSettings", sender: self)
+        self.perform(segue: StoryboardSegue.Settings.lessonSettings, sender: self)
       })
     model.add(BasicModelItem(style: .default,
                              title: "Reviews",
                              accessoryType: .disclosureIndicator) { [unowned self] in
-        self.performSegue(withIdentifier: "reviewSettings", sender: self)
+        self.perform(segue: StoryboardSegue.Settings.reviewSettings, sender: self)
       })
     model.add(BasicModelItem(style: .default,
                              title: "Radicals, Kanji & Vocabulary",
                              accessoryType: .disclosureIndicator) { [unowned self] in
-        self.performSegue(withIdentifier: "subjectDetailsSettings", sender: self)
+        self.perform(segue: StoryboardSegue.Settings.subjectDetailsSettings, sender: self)
       })
 
     model.add(section: "Diagnostics")
@@ -70,32 +76,36 @@ class SettingsViewController: UITableViewController, TKMViewController {
         .add(BasicModelItem(style: .value1, title: "Version", subtitle: version,
                             accessoryType: .none))
     }
-    let exportLocalDatabaseItem = BasicModelItem(style: .subtitle,
-                                                 title: "Export local database",
-                                                 subtitle: "To attach to bug reports or email to the developer",
-                                                 accessoryType: .disclosureIndicator,
-                                                 target: self,
-                                                 action: #selector(didTapSendBugReport(_:)))
-    exportLocalDatabaseItem.numberOfSubtitleLines = 0
-    model.add(exportLocalDatabaseItem)
+    model.add(BasicModelItem(style: .default,
+                             title: "Developer options",
+                             accessoryType: .disclosureIndicator) { [unowned self] in
+        navigationController?.pushViewController(DeveloperOptionsViewController(services: services),
+                                                 animated: true)
+      })
 
     model.addSection()
     let logOutItem = BasicModelItem(style: .default,
                                     title: "Log out",
                                     subtitle: nil,
-                                    accessoryType: .none,
-                                    target: self,
-                                    action: #selector(didTapLogOut(_:)))
-    logOutItem.textColor = .systemRed
+                                    accessoryType: .none) { [unowned self] in didTapLogOut() }
+    logOutItem.textColor = TKMStyle.Color.accent
     model.add(logOutItem)
 
+    model.addSection()
+    model.add(BasicModelItem(style: .default,
+                             title: "Credits",
+                             accessoryType: .disclosureIndicator) { [unowned self] in
+        navigationController?.pushViewController(CreditsViewController(), animated: true)
+      })
+
     self.model = model
+    styleRows(model)
     model.reloadTable()
   }
 
   override func prepare(for segue: UIStoryboardSegue, sender _: Any?) {
-    switch segue.identifier {
-    case "reviewSettings":
+    switch StoryboardSegue.Settings(segue) {
+    case .reviewSettings:
       let vc = segue.destination as! ReviewSettingsViewController
       vc.setup(services: services)
 
@@ -125,7 +135,7 @@ class SettingsViewController: UITableViewController, TKMViewController {
 
   // MARK: - Tap handlers
 
-  @objc private func didTapLogOut(_: Any?) {
+  private func didTapLogOut() {
     let c = UIAlertController(title: "Are you sure?", message: nil, preferredStyle: .alert)
     c.addAction(UIAlertAction(title: "Log out", style: .destructive, handler: { _ in
       NotificationCenter.default.post(name: .logout, object: self)
@@ -133,10 +143,79 @@ class SettingsViewController: UITableViewController, TKMViewController {
     c.addAction(UIAlertAction(title: "Cancel", style: .cancel, handler: nil))
     present(c, animated: true, completion: nil)
   }
+}
 
-  @objc private func didTapSendBugReport(_: Any?) {
-    let c = UIActivityViewController(activityItems: [LocalCachingClient.databaseUrl()],
-                                     applicationActivities: nil)
-    present(c, animated: true, completion: nil)
+// The user's avatar, name and level, at the top of the settings.
+private class SettingsAccountItem: TableModelItem {
+  let username: String
+  let level: Int
+  let imageURL: URL
+
+  init(username: String, level: Int, imageURL: URL) {
+    self.username = username
+    self.level = level
+    self.imageURL = imageURL
+  }
+
+  var cellFactory: TableModelCellFactory {
+    .fromDefaultConstructor(cellClass: SettingsAccountCell.self)
+  }
+}
+
+private class SettingsAccountCell: TableModelCell {
+  @TypedModelItem var item: SettingsAccountItem
+
+  // Haneke needs a size to pick its cache format before the first layout.
+  private let avatar = UIImageView(frame: CGRect(x: 0, y: 0, width: 52, height: 52))
+  private let nameLabel = UILabel()
+  private let detailLabel = UILabel()
+
+  override init(style: UITableViewCell.CellStyle, reuseIdentifier: String?) {
+    super.init(style: style, reuseIdentifier: reuseIdentifier)
+    selectionStyle = .none
+
+    avatar.backgroundColor = TKMStyle.Color.grey80
+    avatar.contentMode = .scaleAspectFill
+    avatar.layer.cornerRadius = 26
+    avatar.clipsToBounds = true
+
+    nameLabel.font = UIFontMetrics(forTextStyle: .headline)
+      .scaledFont(for: UIFont.systemFont(ofSize: 18, weight: .black))
+    nameLabel.textColor = TKMStyle.Color.label
+    detailLabel.font = UIFontMetrics(forTextStyle: .subheadline)
+      .scaledFont(for: UIFont.systemFont(ofSize: 13))
+    detailLabel.textColor = TKMStyle.Color.grey33
+    for label in [nameLabel, detailLabel] {
+      label.adjustsFontForContentSizeCategory = true
+    }
+
+    let labels = UIStackView(arrangedSubviews: [nameLabel, detailLabel])
+    labels.axis = .vertical
+    labels.spacing = 2
+    let row = UIStackView(arrangedSubviews: [avatar, labels])
+    row.alignment = .center
+    row.spacing = 14
+    row.translatesAutoresizingMaskIntoConstraints = false
+    contentView.addSubview(row)
+
+    NSLayoutConstraint.activate([
+      avatar.widthAnchor.constraint(equalToConstant: 52),
+      avatar.heightAnchor.constraint(equalToConstant: 52),
+      row.leadingAnchor.constraint(equalTo: contentView.leadingAnchor, constant: 16),
+      row.trailingAnchor.constraint(lessThanOrEqualTo: contentView.trailingAnchor, constant: -16),
+      row.topAnchor.constraint(equalTo: contentView.topAnchor, constant: 16),
+      row.bottomAnchor.constraint(equalTo: contentView.bottomAnchor, constant: -16),
+    ])
+  }
+
+  @available(*, unavailable)
+  required init?(coder _: NSCoder) {
+    fatalError("init(coder:) has not been implemented")
+  }
+
+  override func update() {
+    nameLabel.text = item.username
+    detailLabel.text = "Level \(item.level) · WaniKani"
+    avatar.hnk_setImage(from: item.imageURL)
   }
 }

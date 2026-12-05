@@ -1,4 +1,4 @@
-// Copyright 2022 David Sansome
+// Copyright David Sansome
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -17,24 +17,32 @@ import Foundation
 class EditableTextModelItem: AttributedModelItem {
   let placeholderText: String
   let font: UIFont
+  let autoCapitalizationType: UITextAutocapitalizationType
+  let maximumNumberOfLines: Int
 
   var textChangedCallback: ((_ text: String) -> Void)?
+  var becomeFirstResponderImmediately = true
 
   init(text: NSAttributedString, placeholderText: String, rightButtonImage: UIImage?,
-       font: UIFont) {
+       font: UIFont, autoCapitalizationType: UITextAutocapitalizationType = .sentences,
+       maximumNumberOfLines: Int = 0) {
     self.placeholderText = placeholderText
     self.font = font
+    self.autoCapitalizationType = autoCapitalizationType
+    self.maximumNumberOfLines = maximumNumberOfLines
     super.init(text: text)
 
     self.rightButtonImage = rightButtonImage
   }
 
-  override func cellClass() -> AnyClass! {
-    EditableTextModelCell.self
+  override var cellFactory: TableModelCellFactory {
+    .fromDefaultConstructor(cellClass: EditableTextModelCell.self)
   }
 }
 
 class EditableTextModelCell: AttributedModelCell, UITextViewDelegate {
+  @TypedModelItem var editableItem: EditableTextModelItem
+
   var placeholderLabel: UILabel!
 
   override init(style: UITableViewCell.CellStyle, reuseIdentifier: String?) {
@@ -53,30 +61,50 @@ class EditableTextModelCell: AttributedModelCell, UITextViewDelegate {
     super.layoutSubviews()
 
     placeholderLabel.isHidden = !textView.text.isEmpty
-    placeholderLabel.frame = textView.frame
+
+    // Make the placeholder overlap the textView, but use the full height of the cell so it's not
+    // clipped.
+    placeholderLabel.frame = CGRect(x: textView.frame.minX, y: bounds.minY,
+                                    width: textView.frame.width, height: bounds.height)
   }
 
-  override func update(with baseItem: TKMModelItem!) {
-    super.update(with: baseItem)
-    let item = baseItem as! EditableTextModelItem
+  override func update() {
+    super.update()
 
-    textView.font = item.font
-    placeholderLabel.text = item.placeholderText
-    placeholderLabel.font = item.font
+    textView.font = editableItem.font
+    // Only set textColor if the attributed text doesn't have background colors
+    // (preserves markup coloring)
+    let hasBackgroundColor = editableItem.text.length > 0 &&
+      editableItem.text.attribute(.backgroundColor, at: 0, effectiveRange: nil) != nil
+    if !hasBackgroundColor {
+      textView.textColor = TKMStyle.Color.label
+    }
+    textView.autocapitalizationType = editableItem.autoCapitalizationType
+    textView.textContainer.maximumNumberOfLines = editableItem.maximumNumberOfLines
+    placeholderLabel.text = editableItem.placeholderText
+    placeholderLabel.font = editableItem.font
     placeholderLabel.textColor = TKMStyle.Color.placeholderText
 
     if item.rightButtonImage != nil {
       textView.isEditable = false
     } else {
       textView.isEditable = true
-      textView.becomeFirstResponder()
+      if editableItem.becomeFirstResponderImmediately {
+        textView.becomeFirstResponder()
+      }
     }
   }
 
   override func didTapRightButton() {
+    guard let item = $editableItem else { return }
+
+    if let rightButtonCallback = item.rightButtonCallback {
+      rightButtonCallback(self)
+      return
+    }
+
     removeRightButton()
 
-    let item = self.item as! EditableTextModelItem
     item.rightButtonImage = nil
 
     // Make the text view editable and start editing.
@@ -99,8 +127,21 @@ class EditableTextModelCell: AttributedModelCell, UITextViewDelegate {
       self?.tableView?.endUpdates()
     }
 
-    let item = self.item as! EditableTextModelItem
+    guard let item = $editableItem else { return }
     item.text = textView.attributedText
     item.textChangedCallback?(textView.text)
+  }
+
+  func textView(_ textView: UITextView, shouldChangeTextIn _: NSRange,
+                replacementText text: String) -> Bool {
+    // don't allow more lines of text than wanted
+    // code edited from https://stackoverflow.com/a/54924572/3938401
+    if textView.textContainer.maximumNumberOfLines == 0 {
+      return true
+    }
+    let existingLines = textView.text.components(separatedBy: CharacterSet.newlines)
+    let newLines = text.components(separatedBy: CharacterSet.newlines)
+    let linesAfterChange = existingLines.count + newLines.count - 1
+    return linesAfterChange <= textView.textContainer.maximumNumberOfLines
   }
 }

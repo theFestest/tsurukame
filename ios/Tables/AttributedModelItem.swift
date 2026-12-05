@@ -1,4 +1,4 @@
-// Copyright 2022 David Sansome
+// Copyright David Sansome
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -17,7 +17,7 @@ import Foundation
 private let kEdgeInsets = UIEdgeInsets(top: 8, left: 16, bottom: 8, right: 16)
 private let kMinimumHeight: CGFloat = 44
 
-class AttributedModelItem: NSObject, TKMModelItem {
+class AttributedModelItem: TableModelItem {
   var text: NSAttributedString
 
   var rightButtonImage: UIImage?
@@ -25,15 +25,16 @@ class AttributedModelItem: NSObject, TKMModelItem {
 
   init(text: NSAttributedString) {
     self.text = text
-    super.init()
   }
 
-  func cellClass() -> AnyClass! {
-    AttributedModelCell.self
+  var cellFactory: TableModelCellFactory {
+    .fromDefaultConstructor(cellClass: AttributedModelCell.self)
   }
 }
 
-class AttributedModelCell: TKMModelCell {
+class AttributedModelCell: TableModelCell {
+  @TypedModelItem var item: AttributedModelItem
+
   var textView: UITextView!
   var rightButton: UIButton?
 
@@ -43,7 +44,12 @@ class AttributedModelCell: TKMModelCell {
     selectionStyle = .none
     isUserInteractionEnabled = true
 
-    textView = UITextView(frame: bounds)
+    if #available(iOS 16.0, *) {
+      textView = UITextView(usingTextLayoutManager: false)
+      textView.frame = bounds
+    } else {
+      textView = UITextView(frame: bounds)
+    }
     textView.isEditable = false
     textView.isScrollEnabled = false
     textView.textContainerInset = .zero
@@ -57,7 +63,7 @@ class AttributedModelCell: TKMModelCell {
     fatalError("init(coder:) has not been implemented")
   }
 
-  private func caluclateLayouts(_ availableRect: CGRect)
+  private func calculateLayouts(_ availableRect: CGRect)
     -> (rightButtonFrame: CGRect?, exclusionPaths: [UIBezierPath], textHeight: CGFloat) {
     var rightButtonFrame: CGRect?
     var exclusionPaths = [UIBezierPath]()
@@ -73,25 +79,14 @@ class AttributedModelCell: TKMModelCell {
       exclusionPaths.append(UIBezierPath(rect: rightButtonFrame!))
     }
 
-    // Calculate the height of the text. We can't just use UITextView.sizeThatFits because it gets
-    // the wrong answer for CJK text. The order here matters, see
-    // https://github.com/facebook/AsyncDisplayKit/issues/2894.
-    let storage = NSTextStorage()
-    let manager = NSLayoutManager()
-    manager.usesFontLeading = false
-    storage.addLayoutManager(manager)
-    storage.setAttributedString(textView.attributedText)
+    textView.frame = CGRect(origin: textView.frame.origin,
+                            size: CGSize(width: availableRect.width,
+                                         height: textView.frame.height))
 
-    var size = availableRect.size
-    size.height = CGFloat.greatestFiniteMagnitude
+    textView.textContainer.exclusionPaths = exclusionPaths
+    textView.layoutManager.ensureLayout(for: textView.textContainer)
 
-    let container = NSTextContainer(size: size)
-    container.lineFragmentPadding = 0
-    container.exclusionPaths = exclusionPaths
-    manager.addTextContainer(container)
-    manager.ensureLayout(for: container)
-
-    let textHeight = manager.usedRect(for: container).height
+    let textHeight = textView.sizeThatFits(availableRect.size).height
 
     return (rightButtonFrame: rightButtonFrame, exclusionPaths: exclusionPaths,
             textHeight: textHeight)
@@ -99,7 +94,7 @@ class AttributedModelCell: TKMModelCell {
 
   override func sizeThatFits(_ size: CGSize) -> CGSize {
     let availableRect = CGRect(origin: .zero, size: size).inset(by: kEdgeInsets)
-    let layout = caluclateLayouts(availableRect)
+    let layout = calculateLayouts(availableRect)
 
     return CGSize(width: availableRect.width, height: max(kMinimumHeight,
                                                           layout.textHeight + kEdgeInsets
@@ -110,12 +105,11 @@ class AttributedModelCell: TKMModelCell {
     super.layoutSubviews()
 
     var availableRect = bounds.inset(by: kEdgeInsets)
-    let layout = caluclateLayouts(availableRect)
+    let layout = calculateLayouts(availableRect)
 
     if let rightButton = rightButton, let rightButtonFrame = layout.rightButtonFrame {
       rightButton.frame = rightButtonFrame
     }
-    textView.textContainer.exclusionPaths = layout.exclusionPaths
 
     let textViewSize = CGSize(width: availableRect.width, height: layout.textHeight)
 
@@ -128,10 +122,7 @@ class AttributedModelCell: TKMModelCell {
     textView.frame = availableRect
   }
 
-  override func update(with baseItem: TKMModelItem!) {
-    super.update(with: baseItem)
-    let item = baseItem as! AttributedModelItem
-
+  override func update() {
     textView.attributedText = item.text
 
     if let rightButtonImage = item.rightButtonImage {
@@ -149,8 +140,7 @@ class AttributedModelCell: TKMModelCell {
   }
 
   func removeRightButton() {
-    let item = self.item as! AttributedModelItem
-    item.rightButtonImage = nil
+    $item?.rightButtonImage = nil
 
     rightButton?.removeFromSuperview()
     rightButton = nil
@@ -158,7 +148,6 @@ class AttributedModelCell: TKMModelCell {
   }
 
   @objc func didTapRightButton() {
-    let item = self.item as! AttributedModelItem
-    item.rightButtonCallback?(self)
+    $item?.rightButtonCallback?(self)
   }
 }

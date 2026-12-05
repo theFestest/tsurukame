@@ -1,4 +1,4 @@
-// Copyright 2022 David Sansome
+// Copyright David Sansome
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -14,32 +14,31 @@
 
 import Foundation
 
-class SubjectCollectionModelItem: NSObject, TKMModelItem {
+class SubjectCollectionModelItem: TableModelItem {
   let subjects: [Int64]
+  let fontSize: CGFloat
   let localCachingClient: LocalCachingClient
   weak var delegate: SubjectChipDelegate?
 
-  init(subjects: [Int64], localCachingClient: LocalCachingClient,
-       delegate: SubjectChipDelegate) {
+  init(subjects: [Int64], fontSize: CGFloat, localCachingClient: LocalCachingClient,
+       delegate: SubjectChipDelegate? = nil) {
     self.subjects = subjects
+    self.fontSize = fontSize
     self.localCachingClient = localCachingClient
     self.delegate = delegate
   }
 
-  func cellClass() -> AnyClass! {
-    SubjectCollectionModelView.self
+  var cellFactory: TableModelCellFactory {
+    .fromDefaultConstructor(cellClass: SubjectCollectionModelView.self)
   }
 }
 
-private class SubjectCollectionModelView: TKMModelCell {
+private class SubjectCollectionModelView: TableModelCell {
+  @TypedModelItem var item: SubjectCollectionModelItem
+
   var chips = [SubjectChip]()
 
-  override func update(with item: TKMModelItem!) {
-    super.update(with: item)
-    guard let item = item as? SubjectCollectionModelItem else {
-      return
-    }
-
+  override func update() {
     selectionStyle = .none
 
     // Remove all existing chips.
@@ -52,7 +51,8 @@ private class SubjectCollectionModelView: TKMModelCell {
     for subjectId in item.subjects {
       if let subject = item.localCachingClient.getSubject(id: subjectId),
          let delegate = item.delegate {
-        let chip = SubjectChip(subject: subject, showMeaning: true, delegate: delegate)
+        let chip = SubjectChip(subject: subject, showMeaning: true, meaningFontSize: item.fontSize,
+                               delegate: delegate)
         contentView.addSubview(chip)
         chips.append(chip)
       }

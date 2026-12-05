@@ -1,4 +1,4 @@
-// Copyright 2018 David Sansome
+// Copyright David Sansome
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -18,7 +18,7 @@
 
 NS_ASSUME_NONNULL_BEGIN
 
-void EnsureInitialised() {
+void EnsureInitialised(void) {
   dispatch_once(&sOnceToken, ^{
     kReplacements = @{
       @"a" : @"\u3042",
@@ -314,13 +314,17 @@ void EnsureInitialised() {
     };
 
     kConsonants = [NSCharacterSet characterSetWithCharactersInString:@"bcdfghjklmnpqrstvwxyz"];
+    kVowels = [NSCharacterSet characterSetWithCharactersInString:@"aeiou"];
     kN = [NSCharacterSet characterSetWithCharactersInString:@"nm"];
     kCanFollowN = [NSCharacterSet characterSetWithCharactersInString:@"aiueony"];
   });
 }
 
-NSString *TKMConvertKanaText(NSString *input) {
+NSString *TKMConvertKanaText(NSString *input, bool *__nullable convertedAllCharacters) {
   EnsureInitialised();
+  if (convertedAllCharacters != NULL) {
+    *convertedAllCharacters = true;
+  }
 
   NSMutableString *ret = [NSMutableString stringWithString:input];
   for (int i = 0; i < ret.length; ++i) {
@@ -360,6 +364,9 @@ NSString *TKMConvertKanaText(NSString *input) {
   for (int i = (int)ret.length - 1; i >= 0; --i) {
     if ([[NSCharacterSet lowercaseLetterCharacterSet] characterIsMember:[ret characterAtIndex:i]]) {
       [ret deleteCharactersInRange:NSMakeRange(i, 1)];
+      if (convertedAllCharacters != NULL) {
+        *convertedAllCharacters = false;
+      }
     } else {
       break;
     }
@@ -383,7 +390,40 @@ NSString *TKMConvertKanaText(NSString *input) {
 - (BOOL)textField:(UITextField *)textField
     shouldChangeCharactersInRange:(NSRange)range
                 replacementString:(NSString *)string {
-  [_delegate textField:textField shouldChangeCharactersInRange:range replacementString:string];
+  if ([_delegate respondsToSelector:@selector(textField:
+                                        shouldChangeCharactersInRange:replacementString:)] &&
+      ![_delegate textField:textField
+          shouldChangeCharactersInRange:range
+                      replacementString:string]) {
+    return NO;
+  }
+  // handle case where range.length != 0 and user wants to type a single vowel (e.g. a -> あ).
+  // the text input should auto-change that character to the applicable hiragana/katakana.
+  // this is essentially a special case as we are dealing with a range > 0 and replacing
+  // that range with some text.
+  if (_enabled && range.length > 0 && string.length == 1) {
+    unichar ch = [string characterAtIndex:0];
+    if ([kVowels characterIsMember:tolower(ch)]) {
+      BOOL firstCharacterIsUppercase =
+          [[NSCharacterSet uppercaseLetterCharacterSet] characterIsMember:ch];
+      NSString *replacement = kReplacements[[string lowercaseString]];
+      if (firstCharacterIsUppercase || _alphabet == kTKMAlphabetKatakana) {
+        replacement = [replacement stringByApplyingTransform:NSStringTransformHiraganaToKatakana
+                                                     reverse:NO];
+      }
+      textField.text = [textField.text stringByReplacingCharactersInRange:range
+                                                               withString:replacement];
+      textField.textAlignment = NSTextAlignmentCenter;
+      UITextPosition *updatedTextPosition =
+          [textField positionFromPosition:textField.beginningOfDocument offset:range.location + 1];
+      textField.selectedTextRange = [textField textRangeFromPosition:updatedTextPosition
+                                                          toPosition:updatedTextPosition];
+      return NO;
+    }
+  }
+
+  // if not enabled, or our range is > 0, or we are replacing with the empty string,
+  // let the text field handle itself
   if (!_enabled || range.length != 0 || string.length == 0) {
     return YES;
   }
@@ -403,10 +443,12 @@ NSString *TKMConvertKanaText(NSString *input) {
         [kConsonants characterIsMember:newChar] && [kConsonants characterIsMember:lastChar]) {
       NSString *replacementString =
           (lastCharWasUppercase || _alphabet == kTKMAlphabetKatakana) ? @"ッ" : @"っ";
+      UITextRange *beforeChangeRange = textField.selectedTextRange;
       textField.text =
           [textField.text stringByReplacingCharactersInRange:NSMakeRange(range.location - 1, 1)
                                                   withString:replacementString];
-      [textField setTextAlignment:NSTextAlignmentCenter];
+      textField.textAlignment = NSTextAlignmentCenter;
+      textField.selectedTextRange = beforeChangeRange;
 
       return YES;
     }
@@ -416,10 +458,12 @@ NSString *TKMConvertKanaText(NSString *input) {
         ![kCanFollowN characterIsMember:newChar]) {
       NSString *replacementString =
           (lastCharWasUppercase || _alphabet == kTKMAlphabetKatakana) ? @"ン" : @"ん";
+      UITextRange *beforeChangeRange = textField.selectedTextRange;
       textField.text =
           [textField.text stringByReplacingCharactersInRange:NSMakeRange(range.location - 1, 1)
                                                   withString:replacementString];
-      [textField setTextAlignment:NSTextAlignmentCenter];
+      textField.textAlignment = NSTextAlignmentCenter;
+      textField.selectedTextRange = beforeChangeRange;
 
       return YES;
     }
@@ -446,7 +490,16 @@ NSString *TKMConvertKanaText(NSString *input) {
       }
       textField.text = [textField.text stringByReplacingCharactersInRange:replacementRange
                                                                withString:replacement];
-      [textField setTextAlignment:NSTextAlignmentCenter];
+      textField.textAlignment = NSTextAlignmentCenter;
+      // range is before the new letter is typed, so it is off by 1 from where it would be if we
+      // made no changes, so we add in 1 again for the new final position
+      NSUInteger updatedPosition = text.length > replacement.length
+                                       ? range.location - (text.length - replacement.length) + 1
+                                       : range.location + 1;
+      UITextPosition *updatedTextPosition =
+          [textField positionFromPosition:textField.beginningOfDocument offset:updatedPosition];
+      textField.selectedTextRange = [textField textRangeFromPosition:updatedTextPosition
+                                                          toPosition:updatedTextPosition];
 
       return NO;
     }

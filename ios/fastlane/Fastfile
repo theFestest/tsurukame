@@ -78,9 +78,16 @@ lane :beta do
     build_configuration: "Release",
   )
 
+  update_project_provisioning(
+    xcodeproj: "Tsurukame.xcodeproj",
+    target_filter: "^ReviewLiveActivity$",
+    profile:ENV["sigh_com.davidsansome.wanikani.liveactivity_appstore_profile-path"],
+    build_configuration: "Release",
+  )
+
   build_app(
     scheme: "Tsurukame",
-    include_bitcode: true,
+    xcconfig: "BuildConfigurations/TestFlightRelease.xcconfig",
   )
 
   # Generate the changelog from git commits since the last tag.
@@ -126,9 +133,15 @@ lane :release do
     build_configuration: "Release",
   )
 
+  update_project_provisioning(
+    xcodeproj: "Tsurukame.xcodeproj",
+    target_filter: "^ReviewLiveActivity$",
+    profile:ENV["sigh_com.davidsansome.wanikani.liveactivity_appstore_profile-path"],
+    build_configuration: "Release",
+  )
+
   build_app(
     scheme: "Tsurukame",
-    include_bitcode: true,
   )
 
   upload_to_app_store(

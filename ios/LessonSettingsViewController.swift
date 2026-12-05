@@ -1,4 +1,4 @@
-// Copyright 2023 David Sansome
+// Copyright David Sansome
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -15,7 +15,7 @@
 import Foundation
 import UIKit
 
-class LessonSettingsViewController: UITableViewController, TKMViewController {
+class LessonSettingsViewController: SettingsTableViewController, TKMViewController {
   private var model: TableModel?
 
   // MARK: - TKMViewController
@@ -33,41 +33,52 @@ class LessonSettingsViewController: UITableViewController, TKMViewController {
   private func rerender() {
     let model = MutableTableModel(tableView: tableView)
 
+    model.add(section: "Lessons")
     model.add(BasicModelItem(style: .value1,
                              title: "Order",
                              subtitle: lessonOrderValueText,
-                             accessoryType: .disclosureIndicator,
-                             target: self,
-                             action: #selector(didTapLessonOrder(_:))))
+                             accessoryType: .disclosureIndicator) {
+        [unowned self] in self.didTapLessonOrder()
+      })
     model.add(BasicModelItem(style: .value1,
                              title: "Batch size",
                              subtitle: lessonBatchSizeText,
-                             accessoryType: .disclosureIndicator,
-                             target: self,
-                             action: #selector(didTapLessonBatchSize(_:))))
+                             accessoryType: .disclosureIndicator) {
+        [unowned self] in self.didTapLessonBatchSize()
+      })
     model.add(SwitchModelItem(style: .subtitle,
                               title: "Prioritize current level",
                               subtitle: "Teach items from the current level first",
-                              on: Settings.prioritizeCurrentLevel,
-                              target: self,
-                              action: #selector(prioritizeCurrentLevelChanged(_:))))
+                              on: Settings.prioritizeCurrentLevel) {
+        [unowned self] in
+        self.prioritizeCurrentLevelChanged($0)
+      })
     model.add(BasicModelItem(style: .value1,
                              title: "Apprentice limit",
                              subtitle: apprenticeLessonsLimitText,
-                             accessoryType: .disclosureIndicator,
-                             target: self,
-                             action: #selector(didTapApprenticeLessonsLimit(_:))))
-    let kanaOnlyVocabSwitch = SwitchModelItem(style: .subtitle,
-                                              title: "Show kana-only vocabulary",
-                                              subtitle: "Include lessons for kana-only vocabulary" +
-                                                " that were added in May 2023",
-                                              on: Settings.showKanaOnlyVocab,
-                                              target: self,
-                                              action: #selector(showKanaOnlyVocabChanged(_:)))
-    kanaOnlyVocabSwitch.numberOfSubtitleLines = 0
-    model.add(kanaOnlyVocabSwitch)
+                             accessoryType: .disclosureIndicator) {
+        [unowned self] in self.didTapApprenticeLessonsLimit()
+      })
+
+    model.add(section: "Vocabulary")
+    model.add(SwitchModelItem(style: .subtitle,
+                              title: "Show kana-only vocabulary",
+                              subtitle: "Include lessons for kana-only vocabulary" +
+                                " that were added in May 2023",
+                              on: Settings.showKanaOnlyVocab) {
+        [unowned self] in
+        self.showKanaOnlyVocabChanged($0)
+      })
+    model.add(SwitchModelItem(style: .subtitle,
+                              title: "Allow excluding vocabulary items",
+                              subtitle: "Allow excluding vocabulary items from lessons, reviews, etc.",
+                              on: Settings.allowExcludeItems) {
+        [unowned self] in
+        self.allowExcludeVocabChanged($0)
+      })
 
     self.model = model
+    styleRows(model)
     model.reloadTable()
   }
 
@@ -92,37 +103,52 @@ class LessonSettingsViewController: UITableViewController, TKMViewController {
 
   // MARK: - Switch change handlers
 
-  @objc private func prioritizeCurrentLevelChanged(_ switchView: UISwitch) {
+  private func prioritizeCurrentLevelChanged(_ switchView: UISwitch) {
     Settings.prioritizeCurrentLevel = switchView.isOn
   }
 
-  @objc private func showKanaOnlyVocabChanged(_ switchView: UISwitch) {
+  private func showKanaOnlyVocabChanged(_ switchView: UISwitch) {
     Settings.showKanaOnlyVocab = switchView.isOn
+  }
+
+  private func allowExcludeVocabChanged(_ switchView: UISwitch) {
+    Settings.allowExcludeItems = switchView.isOn
   }
 
   // MARK: - Tap handlers
 
-  @objc private func didTapLessonOrder(_: BasicModelItem) {
-    performSegue(withIdentifier: "lessonOrder", sender: self)
+  private func didTapLessonOrder() {
+    perform(segue: StoryboardSegue.LessonSettings.lessonOrder, sender: self)
   }
 
-  @objc private func didTapLessonBatchSize(_: BasicModelItem) {
-    let vc = SettingChoiceListViewController(setting: Settings.$lessonBatchSize,
-                                             title: "Lesson Batch Size",
-                                             helpText: "Set the number of new lessons to be " +
-                                               "introduced before the quiz session.")
-    vc.addChoicesFromRange(3 ... 10, suffix: " lessons")
-    navigationController?.pushViewController(vc, animated: true)
+  private func didTapLessonBatchSize() {
+    navigationController?.pushViewController(makeLessonBatchSizeViewController(), animated: true)
   }
 
-  @objc private func didTapApprenticeLessonsLimit(_: BasicModelItem) {
-    let vc = SettingChoiceListViewController(setting: Settings.$apprenticeLessonsLimit,
-                                             title: "Apprentice Lessons Limit",
-                                             helpText: "Stop yourself from starting new lessons " +
-                                               "if you have more than this number of " +
-                                               "Apprentice-level items already")
-    vc.addChoice(name: "No limit", value: Int.max)
-    vc.addChoicesFromRange(stride(from: 25, through: 200, by: 25), suffix: "")
-    navigationController?.pushViewController(vc, animated: true)
+  private func didTapApprenticeLessonsLimit() {
+    navigationController?.pushViewController(makeApprenticeLessonLimitViewController(),
+                                             animated: true)
   }
+}
+
+func makeLessonBatchSizeViewController() -> UIViewController {
+  let vc = SettingChoiceListViewController(setting: Settings.$lessonBatchSize,
+                                           title: "Lesson Batch Size",
+                                           helpText: "Set the number of new lessons to be " +
+                                             "introduced before the quiz session.")
+  vc.addChoice(name: "1 lesson", value: 1)
+  vc.addChoicesFromRange(2 ... 10, suffix: " lessons")
+
+  return vc
+}
+
+func makeApprenticeLessonLimitViewController() -> UIViewController {
+  let vc = SettingChoiceListViewController(setting: Settings.$apprenticeLessonsLimit,
+                                           title: "Apprentice Lessons Limit",
+                                           helpText: "Stop yourself from starting new lessons " +
+                                             "if you have more than this number of " +
+                                             "Apprentice-level items already")
+  vc.addChoice(name: "No limit", value: Int.max)
+  vc.addChoicesFromRange(stride(from: 25, through: 200, by: 25), suffix: "")
+  return vc
 }

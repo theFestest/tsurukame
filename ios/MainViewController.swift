@@ -1,4 +1,4 @@
-// Copyright 2023 David Sansome
+// Copyright David Sansome
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -22,46 +22,40 @@ private let kProfileImageSize: CGFloat = 80
 
 private let kUpcomingReviewsSection = 1
 
+// The user's Gravatar, or WaniKani's default avatar if they haven't given an email address.
+func currentUserProfileImageURL() -> URL {
+  let email = Settings.gravatarCustomEmail.isEmpty
+    ? Settings.userEmailAddress : Settings.gravatarCustomEmail
+  return email.isEmpty ? URL(string: kDefaultProfileImageURL)!
+    : userProfileImageURL(emailAddress: email)
+}
+
 private func userProfileImageURL(emailAddress: String) -> URL {
   let address = emailAddress.trimmingCharacters(in: .whitespaces).lowercased()
-  let hash = address.MD5()
+  // Gravatar asks for an SHA-256 hash: https://docs.gravatar.com/general/hash/
+  let hash = address.sha256()
 
   let size = kProfileImageSize * UIScreen.main.scale
 
   return URL(string: "https://www.gravatar.com/avatar/\(hash).jpg?s=\(size)&d=\(kDefaultProfileImageURL)")!
 }
 
-private func setTableViewCellCount(_ item: BasicModelItem, count: Int,
-                                   disabledMessage: String? = nil) -> Bool {
-  item.subtitle = count < 0 ? "-" : "\(count)"
-  item.isEnabled = count > 0 && (disabledMessage == nil)
-
-  if let message = disabledMessage {
-    item.title = "\(item.title!) (\(message))"
-  }
-
-  return item.isEnabled
-}
-
 class MainViewController: UIViewController, LoginViewControllerDelegate,
-  SearchResultViewControllerDelegate, UISearchControllerDelegate, UITableViewDelegate {
+  SearchResultViewControllerDelegate,
+  UITableViewDelegate, MainWaniKaniTabViewController.Delegate {
   var services: TKMServices!
-  var model: TableModel!
+
   @IBOutlet var titleView: MainTitleView!
   @IBOutlet var vacationView: VacationModeView!
   @IBOutlet var progressView: UIProgressView!
-  @IBOutlet var tableView: UITableView!
   @IBOutlet var headerGradient: GradientView!
 
-  var searchController: UISearchController!
-  weak var searchResultsViewController: SearchResultViewController!
+  var searchResultsViewController: SearchResultViewController!
+  weak var tabBarViewController: MainTabBarViewController?
+
   var hourlyRefreshTimer = Timer()
   var isShowingUnauthorizedAlert = false
-  var hasLessons = false
-  var hasReviews = false
-  var updatingTableModel = false
-
-  var selectedSubjectCatalogLevel = -1
+  var isUpdating = false
 
   private let nd = NotificationDispatcher()
 
@@ -72,64 +66,30 @@ class MainViewController: UIViewController, LoginViewControllerDelegate,
   override func viewDidLoad() {
     super.viewDidLoad()
 
-    tableView.delegate = self
-
-    // Show a background image.
-    let backgroundView = UIImageView(image: UIImage(named: "launch_screen"))
-    backgroundView.alpha = 0.25
-    tableView.backgroundView = backgroundView
-
-    // Add a refresh control for when the user pulls down.
-    let refreshControl = UIRefreshControl()
-    refreshControl.tintColor = TKMStyle.Color.label
-    refreshControl.backgroundColor = nil
-    refreshControl.attributedTitle = NSMutableAttributedString(string: "Pull to refresh...")
-    refreshControl.addAction(for: .valueChanged) { [weak self] in self?.didPullToRefresh() }
-    tableView.refreshControl = refreshControl
-
     // Create the search results view controller.
-    let searchResultsVC = storyboard?
-      .instantiateViewController(withIdentifier: "searchResults") as! SearchResultViewController
+    let searchResultsVC = StoryboardScene.SearchResult.initialScene.instantiate()
     searchResultsVC.setup(services: services, delegate: self)
     searchResultsViewController = searchResultsVC
 
-    // Create the search controller.
-    searchController = UISearchController(searchResultsController: searchResultsViewController)
-    searchController.searchResultsUpdater = searchResultsViewController
-    searchController.delegate = self
-
-    // Configure the search bar.
-    let searchBar = searchController.searchBar
-    searchBar.barTintColor = TKMStyle.radicalColor2
-    searchBar.autocapitalizationType = .none
-
-    let originalSearchBarTintColor = searchBar.tintColor
-    searchBar.tintColor = .white // Make the button white.
-
-    if #available(iOS 13, *) {
-      let searchTextField = searchBar.searchTextField
-      searchTextField.backgroundColor = .systemBackground
-      searchTextField.tintColor = originalSearchBarTintColor
-    } else {
-      for view in searchBar.subviews[0].subviews {
-        if view.isKind(of: UITextField.self) {
-          // Make the input field cursor dark blue.
-          view.tintColor = originalSearchBarTintColor
-        }
+    view.backgroundColor = TKMStyle.Color.background
+    if let items = navigationItem.rightBarButtonItems, items.count == 2 {
+      items[0].image = UIImage(systemName: "gearshape")
+      items[1].image = UIImage(systemName: "magnifyingglass")
+      for item in items {
+        item.tintColor = TKMStyle.Color.label
       }
     }
-
-    // Configure the navigation item.
-    navigationItem.leftBarButtonItem = UIBarButtonItem(customView: titleView)
 
     updateGradientColors()
     updateHourlyTimer()
     recreateTableModel()
 
     nd.add(name: .lccAvailableItemsChanged) { [weak self] _ in self?.availableItemsChanged() }
+    nd.add(name: .lccRecentMistakesCountChanged) { [weak self] _ in self?.availableItemsChanged() }
     nd.add(name: .lccUserInfoChanged) { [weak self] _ in self?.userInfoChanged() }
     nd.add(name: .lccSRSCategoryCountsChanged) { [weak self] _ in self?.srsLevelCountsChanged() }
     nd.add(name: .lccUnauthorized) { [weak self] _ in self?.clientIsUnauthorized() }
+    nd.add(name: .lccHibernating) { [weak self] _ in self?.clientIsHibernating() }
     nd
       .add(name: UIApplication.didEnterBackgroundNotification) { [weak self] _ in
         self?.applicationDidEnterBackground()
@@ -141,118 +101,28 @@ class MainViewController: UIViewController, LoginViewControllerDelegate,
   }
 
   private func updateGradientColors() {
-    headerGradient.colors = TKMStyle.radicalGradient
+    // The header sits on plain paper; the gradient view is kept so the layout doesn't change.
+    let paper = TKMStyle.Color.background.resolvedColor(with: traitCollection).cgColor
+    headerGradient.colors = [paper, paper]
   }
 
   private func scheduleTableModelUpdate() {
-    if updatingTableModel {
+    if isUpdating {
       return
     }
-    updatingTableModel = true
+    isUpdating = true
 
     DispatchQueue.main.async {
       WatchHelper.sharedInstance.updatedData(client: self.services.localCachingClient)
-      self.updatingTableModel = false
+      self.isUpdating = false
       self.recreateTableModel()
     }
   }
 
   private func recreateTableModel() {
-    guard let user = services.localCachingClient.getUserInfo() else { return }
-
-    // make sure that the selected subject level is reset each time table is loaded in case things change
-    selectedSubjectCatalogLevel = -1
-
-    let lessons = services.localCachingClient.availableLessonCount
-    let reviews = services.localCachingClient.availableReviewCount
-    let upcomingReviews = services.localCachingClient.upcomingReviews
-    let currentLevelAssignments = services.localCachingClient.getAssignmentsAtUsersCurrentLevel()
-
-    let model = MutableTableModel(tableView: tableView)
-
-    if !user.hasVacationStartedAt {
-      model.add(section: "Currently available")
-      let lessonsItem = BasicModelItem(style: .value1,
-                                       title: "Lessons",
-                                       subtitle: "",
-                                       accessoryType: .disclosureIndicator,
-                                       target: self,
-                                       action: #selector(startLessons))
-      let apprenticeCount = services.localCachingClient.apprenticeCount
-      let limit = Settings.apprenticeLessonsLimit
-      let disabledMessage = apprenticeCount >= limit ? "apprentice limit reached" : nil
-      hasLessons = setTableViewCellCount(lessonsItem, count: lessons,
-                                         disabledMessage: disabledMessage)
-      model.add(lessonsItem)
-
-      let reviewsItem = BasicModelItem(style: .value1,
-                                       title: "Reviews",
-                                       subtitle: "",
-                                       accessoryType: .disclosureIndicator,
-                                       target: self,
-                                       action: #selector(startReviews))
-      hasReviews = setTableViewCellCount(reviewsItem, count: reviews)
-      model.add(reviewsItem)
-
-      model.add(section: "Upcoming reviews")
-      model.add(UpcomingReviewsChartItem(upcomingReviews, currentReviewCount: reviews, at: Date(),
-                                         target: self, action: #selector(showTableForecast)))
-      model
-        .add(createCurrentLevelReviewTimeItem(services: services,
-                                              currentLevelAssignments: currentLevelAssignments))
-    }
-
-    if Settings.showPreviousLevelGraph, user.currentLevel > 1,
-       !services.localCachingClient.hasCompletedPreviousLevel() {
-      let previousLevel = Int(user.currentLevel) - 1
-      model
-        .add(section: "Current level (\(user.currentLevel - 1))")
-      let currentGraphLevelAssignments = services.localCachingClient
-        .getAssignments(level: previousLevel)
-      model.add(CurrentLevelChartItem(currentLevelAssignments: currentGraphLevelAssignments))
-      addShowRemainingAllItems(model: model, level: previousLevel)
-      // add header for next section; graph and other items will be added after this if/else block
-      model.add(section: "Next level (\(user.currentLevel))")
-    } else {
-      model.add(section: "Current level")
-    }
-
-    model.add(CurrentLevelChartItem(currentLevelAssignments: currentLevelAssignments))
-
-    if !user.hasVacationStartedAt {
-      model
-        .add(createLevelTimeRemainingItem(services: services,
-                                          currentLevelAssignments: currentLevelAssignments))
-    }
-    addShowRemainingAllItems(model: model, level: Int(user.currentLevel))
-
-    model.add(section: "All levels")
-    for category in SRSStageCategory.apprentice ... SRSStageCategory.burned {
-      let count = services.localCachingClient.srsCategoryCounts[category.rawValue]
-      model.add(SRSStageCategoryItem(stageCategory: category, count: Int(count)))
-    }
-
-    self.model = model
-    tableView.reloadData()
-
     updateUserInfo()
-  }
 
-  private func addShowRemainingAllItems(model: MutableTableModel, level: Int) {
-    model.add(BasicModelItem(style: .default,
-                             title: "Show remaining",
-                             subtitle: nil,
-                             accessoryType: .disclosureIndicator) {
-        self.selectedSubjectCatalogLevel = level
-        self.performSegue(withIdentifier: "showRemaining", sender: self)
-      })
-    model.add(BasicModelItem(style: .default,
-                             title: "Show all",
-                             subtitle: "",
-                             accessoryType: .disclosureIndicator) {
-        self.selectedSubjectCatalogLevel = level
-        self.performSegue(withIdentifier: "showAll", sender: self)
-      })
+    tabBarViewController?.update()
   }
 
   // MARK: - UIViewController
@@ -298,56 +168,28 @@ class MainViewController: UIViewController, LoginViewControllerDelegate,
   override func viewDidLayoutSubviews() {
     updateTableContentInset(animated: false)
     // Scroll to the very top, including the inset.
-    tableView.contentOffset = CGPoint(x: 0, y: -tableView.contentInset.top)
+    // TODO:
+    // tableView.contentOffset = CGPoint(x: 0, y: -tableView.contentInset.top)
   }
 
   override var preferredStatusBarStyle: UIStatusBarStyle {
-    .lightContent
+    .default
+  }
+
+  override func traitCollectionDidChange(_: UITraitCollection?) {
+    updateGradientColors()
   }
 
   override func prepare(for segue: UIStoryboardSegue, sender _: Any?) {
-    switch segue.identifier {
-    case "startReviews":
-      let assignments = services.localCachingClient.getAllAssignments()
-      let items = ReviewItem.readyForReview(assignments: assignments,
-                                            localCachingClient: services.localCachingClient)
-      if items.count == 0 {
-        return
-      }
+    switch StoryboardSegue.Main(segue) {
+    case .embedTabBar:
+      let vc = segue.destination as! MainTabBarViewController
+      vc.setup(services: services, waniKaniTabDelegate: self)
 
-      let vc = segue.destination as! ReviewContainerViewController
-      vc.setup(services: services, items: items)
+      tabBarViewController = vc
 
-    case "startLessons":
-      let assignments = services.localCachingClient.getAllAssignments()
-      var items = ReviewItem.readyForLessons(assignments: assignments,
-                                             localCachingClient: services.localCachingClient)
-      if items.count == 0 {
-        return
-      }
-
-      items = items.sorted(by: { a, b in a.compareForLessons(other: b) })
-      if items.count > Settings.lessonBatchSize {
-        items = Array(items[0 ..< Int(Settings.lessonBatchSize)])
-      }
-
-      let vc = segue.destination as! LessonsViewController
-      vc.setup(services: services, items: items)
-
-    case "showAll":
-      let vc = segue.destination as! SubjectCatalogueViewController
-      vc.setup(services: services, level: selectedSubjectCatalogLevel)
-
-    case "showRemaining":
-      let vc = segue.destination as! SubjectsRemainingViewController
-      vc.setup(services: services, level: selectedSubjectCatalogLevel)
-
-    case "settings":
+    case .settings:
       let vc = segue.destination as! SettingsViewController
-      vc.setup(services: services)
-
-    case "tableForecast":
-      let vc = segue.destination as! UpcomingReviewsViewController
       vc.setup(services: services)
 
     default:
@@ -355,27 +197,19 @@ class MainViewController: UIViewController, LoginViewControllerDelegate,
     }
   }
 
-  override func traitCollectionDidChange(_: UITraitCollection?) {
-    updateGradientColors()
-  }
-
-  // MARK: - UITableViewDelegate
-
-  func tableView(_: UITableView, estimatedHeightForRowAt indexPath: IndexPath) -> CGFloat {
-    if indexPath.section == kUpcomingReviewsSection {
-      return UIDevice.current.userInterfaceIdiom == .pad ? 360 : 120
-    }
-    return UITableView.automaticDimension
-  }
-
   // MARK: - Navigation bar buttons
 
   @IBAction func searchButtonTapped() {
-    present(searchController, animated: true, completion: nil)
+    // Present the search bar and results together in a modal dialog. The results view controller
+    // owns the search bar and Cancel button in its navigation bar (see SearchResultViewController);
+    // we just wrap it in a navigation controller and present it.
+    let nav = UINavigationController(rootViewController: searchResultsViewController)
+    nav.modalPresentationStyle = .formSheet
+    present(nav, animated: true)
   }
 
   @IBAction func settingsButtonTapped() {
-    performSegue(withIdentifier: "settings", sender: self)
+    perform(segue: StoryboardSegue.Main.settings, sender: self)
   }
 
   // MARK: - Refresh on the hour in the foreground
@@ -457,6 +291,11 @@ class MainViewController: UIViewController, LoginViewControllerDelegate,
         UIView.animate(withDuration: 0.6) {
           self.progressView.alpha = 0.0
         }
+
+        self.services.radicalCharacterImages.downloadAll()
+        if let user = self.services.localCachingClient.getUserInfo(), user.level != 0 {
+          self.services.radicalMnemonicImages.downloadByLevel(byLevel: Int(user.level))
+        }
       }
     }
   }
@@ -473,15 +312,12 @@ class MainViewController: UIViewController, LoginViewControllerDelegate,
 
   func updateUserInfo() {
     guard let user = services.localCachingClient.getUserInfo() else { return }
-    let email = Settings.userEmailAddress
     let guruKanji = services.localCachingClient.guruKanjiCount
-    let imageURL = email.isEmpty ? URL(string: kDefaultProfileImageURL)
-      : userProfileImageURL(emailAddress: email)
 
     titleView.update(username: user.username,
                      level: Int(user.level),
                      guruKanji: Int(guruKanji),
-                     imageURL: imageURL)
+                     imageURL: currentUserProfileImageURL())
 
     updateTableContentInset(animated: true)
   }
@@ -489,7 +325,7 @@ class MainViewController: UIViewController, LoginViewControllerDelegate,
   func updateTableContentInset(animated: Bool) {
     guard let user = services.localCachingClient.getUserInfo() else { return }
 
-    var top: CGFloat = 20.0
+    var top: CGFloat = 0.0
     var vacationAlpha: CGFloat = 0.0
     if user.hasVacationStartedAt {
       top += vacationView.frame.height
@@ -497,7 +333,8 @@ class MainViewController: UIViewController, LoginViewControllerDelegate,
     }
 
     let animations = {
-      self.tableView.contentInset = UIEdgeInsets(top: top, left: 0, bottom: 0, right: 0)
+      // TODO:
+      // self.tableView.contentInset = UIEdgeInsets(top: top, left: 0, bottom: 0, right: 0)
       self.vacationView.alpha = vacationAlpha
     }
     if animated {
@@ -542,12 +379,21 @@ class MainViewController: UIViewController, LoginViewControllerDelegate,
     present(ac, animated: true, completion: nil)
   }
 
+  func clientIsHibernating() {
+    if isShowingUnauthorizedAlert {
+      return
+    }
+    isShowingUnauthorizedAlert = true
+
+    present(CommonErrors.getHibernatingAccountAlertController(), animated: true, completion: nil)
+  }
+
   func loginAgain() {
     guard services.localCachingClient.getUserInfo() != nil else {
       return
     }
 
-    let vc = storyboard?.instantiateViewController(withIdentifier: "login") as! LoginViewController
+    let vc = StoryboardScene.Login.initialScene.instantiate()
     vc.delegate = self
     if !Settings.userEmailAddress.isEmpty {
       vc.forcedEmail = Settings.userEmailAddress
@@ -563,68 +409,20 @@ class MainViewController: UIViewController, LoginViewControllerDelegate,
     isShowingUnauthorizedAlert = false
   }
 
+  // MARK: - MainWaniKaniTabViewController.Delegate
+
   func didPullToRefresh() {
-    tableView.refreshControl?.endRefreshing()
     refresh(quick: false)
   }
 
   // MARK: - Search
 
   func searchResultSelected(subject: TKMSubject) {
-    let vc = storyboard?
-      .instantiateViewController(withIdentifier: "subjectDetailsViewController") as! SubjectDetailsViewController
-    vc.setup(services: services, subject: subject, showHints: true, hideBackButton: false, index: 0)
-    searchController.dismiss(animated: true) {
+    let vc = StoryboardScene.SubjectDetails.initialScene.instantiate()
+    vc.setup(services: services, subject: subject, showHints: true)
+    // Dismiss the search dialog, then push the subject details onto the main navigation stack.
+    dismiss(animated: true) {
       self.navigationController?.pushViewController(vc, animated: true)
     }
-  }
-
-  // MARK: - Keyboard navigation
-
-  @objc func startReviews() {
-    performSegue(withIdentifier: "startReviews", sender: self)
-  }
-
-  @objc func startLessons() {
-    performSegue(withIdentifier: "startLessons", sender: self)
-  }
-
-  @objc func showTableForecast() {
-    performSegue(withIdentifier: "tableForecast", sender: self)
-  }
-
-  override var keyCommands: [UIKeyCommand]? {
-    var ret = [UIKeyCommand]()
-
-    // Press return to keep studying, first lessons then reviews
-    if hasLessons, !hasReviews {
-      ret.append(UIKeyCommand(input: "\r",
-                              modifierFlags: [],
-                              action: #selector(startLessons),
-                              discoverabilityTitle: "Continue lessons"))
-    } else if hasReviews {
-      ret.append(UIKeyCommand(input: "\r",
-                              modifierFlags: [],
-                              action: #selector(startReviews),
-                              discoverabilityTitle: "Continue reviews"))
-    }
-
-    // Command L to start lessons, if any
-    if hasLessons {
-      ret.append(UIKeyCommand(input: "l",
-                              modifierFlags: [.command],
-                              action: #selector(startLessons),
-                              discoverabilityTitle: "Start lessons"))
-    }
-
-    // Command R to start reviews, if any
-    if hasReviews {
-      ret.append(UIKeyCommand(input: "r",
-                              modifierFlags: [.command],
-                              action: #selector(startReviews),
-                              discoverabilityTitle: "Start reviews"))
-    }
-
-    return ret
   }
 }

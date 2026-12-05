@@ -1,4 +1,4 @@
-// Copyright 2022 David Sansome
+// Copyright David Sansome
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -21,6 +21,11 @@ class FontsViewController: DownloadViewController {
 
   func setup(services: TKMServices) {
     self.services = services
+  }
+
+  override func viewWillAppear(_ animated: Bool) {
+    super.viewWillAppear(animated)
+    navigationController?.isNavigationBarHidden = false
   }
 
   func populateModel(_ model: MutableTableModel) {
@@ -54,9 +59,11 @@ class FontsViewController: DownloadViewController {
 
     if fileManager.fileExists(atPath: FontLoader.cacheDirectoryPath) {
       model.addSection()
-      let deleteItem = BasicModelItem(style: .default, title: "Delete all downloaded fonts",
-                                      tapHandler: didTapDeleteAllFonts)
-      deleteItem.textColor = .systemRed
+      let deleteItem = BasicModelItem(style: .default, title: "Delete all downloaded fonts") {
+        [unowned self] in
+        self.didTapDeleteAllFonts()
+      }
+      deleteItem.textColor = TKMStyle.Color.accent
       model.add(deleteItem)
     }
   }

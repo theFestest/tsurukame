@@ -1,4 +1,4 @@
-// Copyright 2023 David Sansome
+// Copyright David Sansome
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -20,10 +20,13 @@ import WaniKaniAPI
 
 extension Notification.Name {
   static let lccUnauthorized = Notification.Name(rawValue: "lccUnauthorized")
+  static let lccHibernating = Notification.Name(rawValue: "lccHibernating")
   static let lccAvailableItemsChanged = Notification.Name("lccAvailableItemsChanged")
   static let lccPendingItemsChanged = Notification.Name("lccPendingItemsChanged")
   static let lccUserInfoChanged = Notification.Name("lccUserInfoChanged")
   static let lccSRSCategoryCountsChanged = Notification.Name("lccSRSCategoryCountsChanged")
+  static let lccRecentMistakesCountChanged = Notification.Name("lccRecentMistakesCountChanged")
+  static let lccSubjectsChanged = Notification.Name("lccSubjectsChanged")
 }
 
 struct ReviewComposition {
@@ -46,33 +49,60 @@ private func postNotificationOnMainQueue(_ notification: Notification.Name) {
   }
 }
 
-@objc class LocalCachingClient: NSObject, SubjectLevelGetter {
+class LocalCachingClient: NSObject, SubjectLevelGetter {
+  let excludedText = "#tsurukameExclude"
+
   let client: WaniKaniAPIClient
   let reachability: Reachability
 
   private var db: FMDatabaseQueue!
+  private var dateFormatter: DateFormatter
+  private var keyValueStore: NSUbiquitousKeyValueStore
+  private var recentMistakeHandler: RecentMistakeHandler
+  private var busySyncing = false
+  private var gotRecentMistakesCloudNotificationWhileSyncing = false
 
   @Cached(notificationName: .lccPendingItemsChanged) var pendingProgressCount: Int
   @Cached(notificationName: .lccPendingItemsChanged) var pendingStudyMaterialsCount: Int
-
-  // swiftformat:disable all
-  @Cached(notificationName: .lccAvailableItemsChanged) var availableSubjects: (
-    lessonCount: Int,
-    reviewComposition: [ReviewComposition]
-  )
-  // swiftformat:enable all
+  @Cached(notificationName: .lccAvailableItemsChanged) var availableSubjects: (lessonCount: Int,
+                                                                               reviewComposition: [
+                                                                                 ReviewComposition
+                                                                               ])
 
   @Cached var guruKanjiCount: Int
   @Cached var apprenticeCount: Int
+  @Cached var recentLessonCount: Int
   @Cached(notificationName: .lccSRSCategoryCountsChanged) var srsCategoryCounts: [Int]
-  @objc @Cached var maxLevelGrantedBySubscription: Int
+  @Cached var maxLevelGrantedBySubscription: Int
+  @Cached var leechCount: Int
 
   init(client: WaniKaniAPIClient, reachability: Reachability) {
     self.client = client
     self.reachability = reachability
 
+    dateFormatter = DateFormatter()
+    dateFormatter.dateFormat = "yyyy-MM-dd HH:mm:ss"
+    keyValueStore = NSUbiquitousKeyValueStore.default
+    recentMistakeHandler = RecentMistakeHandler()
+
     super.init()
     openDatabase()
+
+    // register for notifications before setting up key store so that we don't
+    // run into any crazy race conditions
+    NotificationCenter.default.addObserver(self,
+                                           selector: #selector(receivedRecentMistakesFromCloud),
+                                           name: NSUbiquitousKeyValueStore
+                                             .didChangeExternallyNotification,
+                                           object: keyValueStore)
+
+    let user = getUserInfo()
+    recentMistakeHandler.setup(keyStore: keyValueStore,
+                               storageFileNamePrefix: user?.username ?? "")
+    // ensure we have latest mistakes all merged in from cloud in case we downloaded
+    // data but did not trigger the notification (e.g. app got killed before local merge
+    // or similar)
+    updateRecentMistakesFromCloud(skipReuploadToCloud: true)
 
     _pendingProgressCount.updateBlock = {
       self.countRows(inTable: "pending_progress")
@@ -89,11 +119,20 @@ private func postNotificationOnMainQueue(_ notification: Notification.Name) {
     _apprenticeCount.updateBlock = {
       self.updateApprenticeCount()
     }
+    _recentLessonCount.updateBlock = {
+      self.updateRecentLessonCount()
+    }
+    _leechCount.updateBlock = {
+      self.updateLeechCount()
+    }
     _srsCategoryCounts.updateBlock = {
       self.updateSrsCategoryCounts()
     }
     _maxLevelGrantedBySubscription.updateBlock = {
-      Int(self.getUserInfo()?.maxLevelGrantedBySubscription ?? 0)
+      if FeatureFlags.showAllLevelsForFreeUsers {
+        return 60
+      }
+      return Int(self.getUserInfo()?.maxLevelGrantedBySubscription ?? 0)
     }
   }
 
@@ -117,6 +156,14 @@ private func postNotificationOnMainQueue(_ notification: Notification.Name) {
       }
       return 0
     }
+  }
+
+  func updateRecentLessonCount() -> Int {
+    getAllRecentLessonAssignments().count
+  }
+
+  func updateLeechCount() -> Int {
+    getAllLeeches().count
   }
 
   func updateSrsCategoryCounts() -> [Int] {
@@ -153,7 +200,7 @@ private func postNotificationOnMainQueue(_ notification: Notification.Name) {
     }
 
     let showKanaOnlyVocab = Settings.showKanaOnlyVocab
-    for assignment in getAllAssignments() {
+    for assignment in getNonExcludedAssignments() {
       // Don't count assignments with invalid subjects.  This includes assignments for levels higher
       // than the user's max subscription level.
       if !isValid(subjectId: assignment.subjectID) {
@@ -267,10 +314,34 @@ private func postNotificationOnMainQueue(_ notification: Notification.Name) {
 
     // Version 10. Only added to set the assignment is_kana_only_vocab field.
     "",
+    // Version 11. Added most_recent_mistake_time to allow for recent mistake reviews
+    "ALTER TABLE subject_progress ADD COLUMN last_mistake_time TIMESTAMP;",
+    // Version 12. Review stats and last review stat sync time.
+    """
+    ALTER TABLE sync ADD COLUMN review_stats_updated_after TEXT DEFAULT \"\";
+
+    CREATE TABLE review_stats (
+        id INTEGER PRIMARY KEY,
+        subject_id INTEGER,
+        pb BLOB
+    );
+    CREATE INDEX idx_stat_subject_id ON review_stats (subject_id);
+    """,
+    // Version 13. WaniKani sometimes gives an existing subject a new assignment ID. Older
+    // versions kept the stale assignments alongside the new one, so subjects appeared several
+    // times in lists. Keep only the newest (highest ID) assignment for each subject.
+    """
+    DELETE FROM assignments WHERE id NOT IN (
+      SELECT MAX(id) FROM assignments GROUP BY subject_id
+    );
+    """,
+    // Version 14. New parts of speech were added. Clear the sync marker so all subjects are
+    // downloaded again with the new values.
+    "UPDATE sync SET subjects_updated_after = \"\";",
   ]
 
   private let kInitialSchemaVersion = 8
-  private let kSchemaVersion = 10
+  private let kSchemaVersion = 14
 
   // Run when the user logs out. Clears everything in the database.
   private let kClearAllData = """
@@ -291,6 +362,7 @@ private func postNotificationOnMainQueue(_ notification: Notification.Name) {
   DELETE FROM subjects;
   DELETE FROM voice_actors;
   DELETE FROM audio_urls;
+  DELETE FROM review_stats;
   """
 
   // Run when the user pulls down on the main screen. Clears all locally cached data so it can be
@@ -300,12 +372,14 @@ private func postNotificationOnMainQueue(_ notification: Notification.Name) {
     SET assignments_updated_after = \"\",
         subjects_updated_after = \"\",
         voice_actors_updated_after = \"\",
-        study_materials_updated_after = \"\";
+        study_materials_updated_after = \"\",
+        review_stats_updated_after = \"\";
   DELETE FROM assignments;
   DELETE FROM subjects;
   DELETE FROM subject_progress;
   DELETE FROM voice_actors;
   DELETE FROM study_materials;
+  DELETE FROM review_stats;
   """
 
   private func openDatabase() {
@@ -365,10 +439,157 @@ private func postNotificationOnMainQueue(_ notification: Notification.Name) {
     }
   }
 
+  func isExcluded(studyMaterials: TKMStudyMaterials) -> Bool {
+    studyMaterials.meaningNote.contains(excludedText)
+  }
+
+  func getMeaningNoteDisplay(studyMaterials: TKMStudyMaterials) -> String {
+    studyMaterials.meaningNote.replacingOccurrences(of: excludedText, with: "")
+      .trimmingCharacters(in: .whitespacesAndNewlines)
+  }
+
+  func setExcluded(studyMaterials: inout TKMStudyMaterials,
+                   shouldExclude: Bool) -> Promise<Void> {
+    if shouldExclude {
+      studyMaterials.meaningNote = studyMaterials.meaningNote.appending("\n\(excludedText)")
+        .trimmingCharacters(in: .whitespacesAndNewlines)
+    } else {
+      studyMaterials.meaningNote = getMeaningNoteDisplay(studyMaterials: studyMaterials)
+    }
+    return updateStudyMaterial(studyMaterials)
+  }
+
+  func makeMeaningNote(studyMaterials: TKMStudyMaterials,
+                       note: String) -> String {
+    let excluded = isExcluded(studyMaterials: studyMaterials)
+    return excluded ? note.appending(excludedText) : note
+  }
+
+  func getExcludedAssignments() -> [TKMAssignment] {
+    getAllAssignments().filter { assignment in
+      if assignment.subjectType != .vocabulary {
+        return false
+      }
+      if let activeStudyMaterials = getStudyMaterial(subjectId: assignment.subjectID) {
+        return isExcluded(studyMaterials: activeStudyMaterials)
+      }
+      return false
+    }
+  }
+
+  func excludedCount() -> Int {
+    getExcludedAssignments().count
+  }
+
+  func getNonExcludedAssignments() -> [TKMAssignment] {
+    getAllAssignments().filter { assignment in
+      if assignment.subjectType != .vocabulary {
+        return true
+      }
+      if Settings.allowExcludeItems,
+         let activeStudyMaterials = getStudyMaterial(subjectId: assignment.subjectID) {
+        return !isExcluded(studyMaterials: activeStudyMaterials)
+      }
+      return true
+    }
+  }
+
+  func getAllRecentMistakeAssignments() -> [TKMAssignment] {
+    db.inDatabase { db in
+      getAllRecentMistakeAssignments(transaction: db)
+    }
+  }
+
+  func getAllBurnedAssignments() -> [TKMAssignment] {
+    db.inDatabase { db in
+      getAllBurnedAssignments(transaction: db)
+    }
+  }
+
+  func getAllRecentLessonAssignments() -> [TKMAssignment] {
+    db.inDatabase { db in
+      getAllRecentLessonAssignments(transaction: db)
+    }
+  }
+
+  func getAllLeeches() -> [TKMAssignment] {
+    db.inDatabase { db in
+      getAllLeechAssignments(transaction: db)
+    }
+  }
+
   private func getAllAssignments(transaction db: FMDatabase) -> [TKMAssignment] {
     var ret = [TKMAssignment]()
     for cursor in db.query("SELECT pb FROM assignments") {
       ret.append(cursor.proto(forColumnIndex: 0)!)
+    }
+    return ret
+  }
+
+  private func getAllRecentMistakeAssignments(transaction db: FMDatabase) -> [TKMAssignment] {
+    var ret = [TKMAssignment]()
+    let dayAgo = Calendar.current.date(byAdding: .hour, value: -24, to: Date())!
+    for cursor in db.query("SELECT a.pb " +
+      "FROM subject_progress AS p " +
+      "LEFT JOIN assignments AS a " +
+      "ON p.id = a.subject_id " +
+      "WHERE last_mistake_time >= \"\(dateFormatter.string(from: dayAgo))\"") {
+      if let pb: TKMAssignment = cursor.proto(forColumnIndex: 0) {
+        ret.append(pb)
+      }
+    }
+    return ret
+  }
+
+  private func getAllLeechAssignments(transaction db: FMDatabase) -> [TKMAssignment] {
+    var ret = [TKMAssignment]()
+    for cursor in db.query("SELECT a.pb, rs.pb " +
+      "FROM assignments AS a " +
+      "JOIN review_stats AS rs " +
+      "ON a.subject_id = rs.subject_id ") {
+      if let reviewStatPb: TKMReviewStatistic = cursor.proto(forColumnIndex: 1) {
+        let incorrect = max(reviewStatPb.meaningIncorrect, reviewStatPb.readingIncorrect)
+        let currentStreak = min(reviewStatPb.meaningCurrentStreak,
+                                reviewStatPb.readingCurrentStreak)
+        // formula for leeches from: https://community.wanikani.com/t/userscript-wanikani-open-framework-additional-filters-recent-lessons-leech-training-related-items-and-more/30512
+        if currentStreak > 0,
+           Float(incorrect) / pow(Float(currentStreak), 1.5) >= Settings.leechThreshold,
+           let assignmentPb: TKMAssignment = cursor.proto(forColumnIndex: 0),
+           assignmentPb.hasPassedAt, !assignmentPb.hasBurnedAt {
+          ret.append(assignmentPb)
+        }
+      }
+    }
+    return ret
+  }
+
+  private func getAllBurnedAssignments(transaction db: FMDatabase) -> [TKMAssignment] {
+    var ret = [TKMAssignment]()
+    for cursor in db.query("SELECT a.pb " +
+      "FROM subject_progress AS p " +
+      "LEFT JOIN assignments AS a " +
+      "ON p.id = a.subject_id " +
+      "WHERE srs_stage = \(SRSStage.burned.rawValue)") {
+      ret.append(cursor.proto(forColumnIndex: 0)!)
+    }
+    return ret
+  }
+
+  private func getAllRecentLessonAssignments(transaction db: FMDatabase) -> [TKMAssignment] {
+    // Any item you’ve learned in lessons and haven’t Guru’d in your reviews
+    // will be part of Recent Lessons mode. Once you complete your reviews
+    // and the item moves to the Guru stage, this will no longer remain in Recent Lessons.
+    // https://knowledge.wanikani.com/getting-started/extra-study/
+    var ret = [TKMAssignment]()
+    for cursor in db.query("SELECT a.pb " +
+      "FROM subject_progress AS p " +
+      "LEFT JOIN assignments AS a " +
+      "ON p.id = a.subject_id " +
+      "WHERE srs_stage >= \(SRSStage.apprentice1.rawValue) AND srs_stage <= \(SRSStage.apprentice4.rawValue)") {
+      let assignment = cursor.proto(forColumnIndex: 0) as TKMAssignment?
+      if let assignment = assignment, assignment.hasPassedAt == false {
+        ret.append(assignment)
+      }
     }
     return ret
   }
@@ -449,18 +670,24 @@ private func postNotificationOnMainQueue(_ notification: Notification.Name) {
     }
   }
 
+  func getAssignmentsInCategory(category: SRSStageCategory) -> [TKMAssignment] {
+    db.inDatabase { db in
+      getAssignmentsInCategory(category: category, transaction: db)
+    }
+  }
+
   func getAssignmentsAtUsersCurrentLevel() -> [TKMAssignment] {
     guard let userInfo = getUserInfo() else {
       return []
     }
-    return getAssignments(level: Int(userInfo.level))
+    return getAssignments(level: Int(userInfo.currentLevel))
   }
 
   func hasCompletedPreviousLevel() -> Bool {
     guard let userInfo = getUserInfo() else {
       return false
     }
-    var level = Int(userInfo.level)
+    var level = Int(userInfo.currentLevel)
     if level > 1 {
       level = level - 1
     }
@@ -491,8 +718,8 @@ private func postNotificationOnMainQueue(_ notification: Notification.Name) {
       subjectIds.insert(Int(assignment!.subjectID))
     }
 
-    // Add fake assignments for any other subjects at this level that don't have assignments yet (the
-    // user hasn't unlocked the prerequisite radicals/kanji).
+    // Add fake assignments for any other subjects at this level that don't have assignments yet
+    // (the user hasn't unlocked the prerequisite radicals/kanji).
     let subjectsByLevel = getSubjects(byLevel: level, transaction: db)
     addFakeAssignments(to: &ret, subjectIds: subjectsByLevel.radicals, type: .radical,
                        level: level, excludeSubjectIds: subjectIds)
@@ -501,6 +728,21 @@ private func postNotificationOnMainQueue(_ notification: Notification.Name) {
     addFakeAssignments(to: &ret, subjectIds: subjectsByLevel.vocabulary, type: .vocabulary,
                        level: level, excludeSubjectIds: subjectIds)
 
+    return ret
+  }
+
+  private func getAssignmentsInCategory(category: SRSStageCategory,
+                                        transaction db: FMDatabase) -> [TKMAssignment] {
+    var ret = [TKMAssignment]()
+    for cursor in db.query("SELECT a.pb " +
+      "FROM subject_progress AS p " +
+      "LEFT JOIN assignments AS a " +
+      "ON p.id = a.subject_id " +
+      "WHERE srs_stage >= \(category.firstSrsStage.rawValue) AND srs_stage <= \(category.lastSrsStage.rawValue)") {
+      if let pb: TKMAssignment = cursor.proto(forColumnIndex: 0) {
+        ret.append(pb)
+      }
+    }
     return ret
   }
 
@@ -524,6 +766,34 @@ private func postNotificationOnMainQueue(_ notification: Notification.Name) {
   func getAllSubjects() -> [TKMSubject] {
     db.inDatabase { db in
       getAllSubjects(transaction: db)
+    }
+  }
+
+  // Radicals that are drawn with an image instead of a character. Only radicals are decoded, so
+  // this is much quicker than filtering getAllSubjects().
+  func getRadicalsWithCharacterImages() -> [TKMSubject] {
+    db.inDatabase { db in
+      var ret = [TKMSubject]()
+      for cursor in db.query("SELECT pb FROM subjects WHERE type = ?",
+                             args: [TKMSubject.TypeEnum.radical.rawValue]) {
+        let subject: TKMSubject = cursor.proto(forColumnIndex: 0)!
+        if subject.hasRadical, subject.radical.hasCharacterImageFile_p {
+          ret.append(subject)
+        }
+      }
+      return ret
+    }
+  }
+
+  func getRadicals(byLevel level: Int) -> [TKMSubject] {
+    db.inDatabase { db in
+      var ret = [TKMSubject]()
+      for cursor in db.query("SELECT pb FROM subjects WHERE type = ? AND level = ?",
+                             args: [TKMSubject.TypeEnum.radical.rawValue, level]) {
+        let subject: TKMSubject = cursor.proto(forColumnIndex: 0)!
+        ret.append(subject)
+      }
+      return ret
     }
   }
 
@@ -627,6 +897,38 @@ private func postNotificationOnMainQueue(_ notification: Notification.Name) {
     }
   }
 
+  func getRecentMistakesCount() -> Int {
+    let dayAgo = Calendar.current.date(byAdding: .hour, value: -24, to: Date())!
+    return db.inDatabase { db in
+      let cursor = db.query("SELECT COUNT(*) FROM subject_progress " +
+        "WHERE srs_stage >= \(SRSStage.apprentice1.rawValue) AND last_mistake_time >= \"\(dateFormatter.string(from: dayAgo))\"")
+      if cursor.next() {
+        return Int(cursor.int(forColumnIndex: 0))
+      }
+      return 0
+    }
+  }
+
+  /**
+      Return array of subject/assignment ID (which is the same as subject_progress.id) to last_mistake_time (Date)
+   */
+  func getRecentMistakeTimes() -> [Int32: Date] {
+    let dayAgo = Calendar.current.date(byAdding: .hour, value: -24, to: Date())!
+    var mistakeTimes = [Int32: Date]()
+    db.inDatabase { db in
+      for cursor in db.query("SELECT id, last_mistake_time " +
+        "FROM subject_progress " +
+        "WHERE last_mistake_time >= \"\(dateFormatter.string(from: dayAgo))\"") {
+        let subjectId = cursor.int(forColumnIndex: 0)
+        if let lastMistakeTime = cursor.string(forColumnIndex: 1),
+           let date = dateFormatter.date(from: lastMistakeTime) {
+          mistakeTimes[subjectId] = date
+        }
+      }
+    }
+    return mistakeTimes
+  }
+
   func sendProgress(_ progress: [TKMProgress]) -> Promise<Void> {
     db.inTransaction { db in
       for p in progress {
@@ -643,14 +945,17 @@ private func postNotificationOnMainQueue(_ notification: Notification.Name) {
         } else if p.meaningWrong || p.readingWrong {
           newSrsStage = newSrsStage.previous
         }
-        db.mustExecuteUpdate("REPLACE INTO subject_progress (id, level, srs_stage, subject_type) " +
-          "VALUES (?, ?, ?, ?)",
-          args: [
-            p.assignment.subjectID,
-            p.assignment.level,
-            newSrsStage.rawValue,
-            p.assignment.subjectType.rawValue,
-          ])
+        db
+          .mustExecuteUpdate("REPLACE INTO subject_progress (id, level, srs_stage, subject_type, last_mistake_time) " +
+            "VALUES (?, ?, ?, ?, ?)",
+            args: [
+              p.assignment.subjectID,
+              p.assignment.level,
+              newSrsStage.rawValue,
+              p.assignment.subjectType.rawValue,
+              !p.isLesson && (p.meaningWrong || p.readingWrong)
+                ? dateFormatter.string(from: Date()) : "",
+            ])
       }
     }
 
@@ -659,6 +964,8 @@ private func postNotificationOnMainQueue(_ notification: Notification.Name) {
     _srsCategoryCounts.invalidate()
     _guruKanjiCount.invalidate()
     _apprenticeCount.invalidate()
+    _recentLessonCount.invalidate()
+    _leechCount.invalidate()
 
     return sendPendingProgress(progress, progress: Progress(totalUnitCount: -1))
   }
@@ -769,6 +1076,17 @@ private func postNotificationOnMainQueue(_ notification: Notification.Name) {
       switch err.code {
       case 401:
         postNotificationOnMainQueue(.lccUnauthorized)
+      case 403:
+        // For hibernating acconts, message is: "403: The user is hibernating"
+        if (err.message?.contains("hibernating")) ?? false {
+          postNotificationOnMainQueue(.lccHibernating)
+        } else {
+          logError(code: err.code,
+                   description: err.message,
+                   request: err.request,
+                   response: err.response,
+                   responseData: nil)
+        }
 
       default:
         logError(code: err.code,
@@ -893,6 +1211,10 @@ private func postNotificationOnMainQueue(_ notification: Notification.Name) {
       NSLog("Updated %d assignments at %@", assignments.count, updatedAt)
       self.db.inTransaction { db in
         for assignment in assignments {
+          // A subject can be given a new assignment ID; drop any older assignment for it so the
+          // subject isn't stored twice.
+          db.mustExecuteUpdate("DELETE FROM assignments WHERE subject_id = ? AND id != ?",
+                               args: [assignment.subjectID, assignment.id])
           db.mustExecuteUpdate("REPLACE INTO assignments (id, pb, subject_id) " +
             "VALUES (?, ?, ?)",
             args: [
@@ -900,10 +1222,16 @@ private func postNotificationOnMainQueue(_ notification: Notification.Name) {
               try! assignment.serializedData(),
               assignment.subjectID,
             ])
-          db.mustExecuteUpdate("REPLACE INTO subject_progress (id, level, " +
-            "srs_stage, subject_type) VALUES (?, ?, ?, ?)",
+          // perform an upsert since we don't want to lose any existing last_mistake_time
+          // data via REPLACE INTO.
+          db.mustExecuteUpdate("INSERT INTO subject_progress (id, level, " +
+            "srs_stage, subject_type, last_mistake_time) VALUES (?, ?, ?, ?, ?) " +
+            "ON CONFLICT (id) DO UPDATE SET level = excluded.level, " +
+            "srs_stage = excluded.srs_stage, subject_type = excluded.subject_type",
             args: [assignment.subjectID, assignment.level,
                    assignment.srsStage.rawValue,
+                   assignment.subjectType.rawValue, "",
+                   assignment.level, assignment.srsStage.rawValue,
                    assignment.subjectType.rawValue])
         }
         db.mustExecuteUpdate("UPDATE sync SET assignments_updated_after = ?",
@@ -1005,6 +1333,9 @@ private func postNotificationOnMainQueue(_ notification: Notification.Name) {
         db.mustExecuteUpdate("UPDATE sync SET subjects_updated_after = ?",
                              args: [updatedAt])
       }
+      if !subjects.isEmpty {
+        postNotificationOnMainQueue(.lccSubjectsChanged)
+      }
     }
   }
 
@@ -1050,15 +1381,84 @@ private func postNotificationOnMainQueue(_ notification: Notification.Name) {
     }
   }
 
-  private var busy = false
+  private func fetchReviewStatistics(progress: Progress) -> Promise<Void> {
+    // Get the last review stats update time.
+    let updatedAfter: String = db.inDatabase { db in
+      let cursor = db.query("SELECT review_stats_updated_after FROM sync")
+      if cursor.next() {
+        return cursor.string(forColumnIndex: 0) ?? ""
+      }
+      return ""
+    }
+
+    return firstly { () -> Promise<WaniKaniAPIClient.ReviewStatistics> in
+      client.reviewStatistics(progress: progress, updatedAfter: updatedAfter)
+    }.done { reviewStats, updatedAt in
+      NSLog("Updated %d review stats at %@", reviewStats.count, updatedAt)
+      self.db.inTransaction { db in
+        for stat in reviewStats {
+          db.mustExecuteUpdate("REPLACE INTO review_stats (id, subject_id, pb) " +
+            "VALUES (?, ?, ?)",
+            args: [
+              stat.id,
+              stat.subjectID,
+              try! stat.serializedData(),
+            ])
+        }
+        db.mustExecuteUpdate("UPDATE sync SET review_stats_updated_after = ?",
+                             args: [updatedAt])
+      }
+    }
+  }
+
+  func updateRecentMistakesFromCloud(skipReuploadToCloud: Bool) {
+    let mergedMistakes = RecentMistakeHandler.mergeMistakes(original: getRecentMistakeTimes(),
+                                                            other: recentMistakeHandler
+                                                              .getCloudMistakes())
+    // write data to db
+    db.inDatabase { db in
+      mergedMistakes.forEach { item in
+        db
+          .mustExecuteUpdate("UPDATE subject_progress SET last_mistake_time = ? WHERE id = ?",
+                             args: [
+                               dateFormatter.string(from: item.value),
+                               item.key,
+                             ])
+      }
+    }
+    // make sure cloud is up to date in case we synced incomplete data earlier.
+    // we need to upload mistakes as we have just merged the cloud data
+    // with our local data so that the cloud has the latest data.
+    // for example, if we get a cloud update while we are syncing local data,
+    // we wait until that sync is done. Then, we realize that we got a cloud update,
+    // so we download the cloud update (getCloudMistakes(), and merge it with our local
+    // data. At that point, our local data is up to date, but the cloud has not
+    // received the latest updates that were in our local copy, so we upload those
+    // in the following line.
+    if !skipReuploadToCloud {
+      recentMistakeHandler.uploadMistakesToCloud(mistakes: mergedMistakes)
+    }
+    postNotificationOnMainQueue(.lccRecentMistakesCountChanged)
+  }
+
+  @objc func receivedRecentMistakesFromCloud(notification _: Notification) {
+    if !busySyncing {
+      // we aren't syncing, so go ahead and update our local data with the data
+      // from in the cloud
+      updateRecentMistakesFromCloud(skipReuploadToCloud: false)
+    } else {
+      gotRecentMistakesCloudNotificationWhileSyncing = true
+    }
+  }
+
   func sync(quick: Bool, progress: Progress) -> PMKFinalizer {
-    guard !busy else {
+    guard !busySyncing && reachability.isReachable() else {
       // Set isFinished to true so the caller knows we didn't do any work.
       progress.totalUnitCount = 1
       progress.completedUnitCount = 1
       return Promise.value(()).cauterize()
     }
-    busy = true
+    busySyncing = true
 
     let assignmentProgressUnits: Int64 = quick ? 1 : 8
     let subjectProgressUnits: Int64 = quick ? 1 : 20
@@ -1070,17 +1470,20 @@ private func postNotificationOnMainQueue(_ notification: Notification.Name) {
     requestsAvailable -= pendingProgress.count
     let pendingStudyMaterials = getAllPendingStudyMaterials(limit: requestsAvailable)
 
+    // if you add/edit items in the `.then { _ in when(fulfilled: [` section below,
+    // make sure to update the progress.totalUnitCount calculation here.
     progress.totalUnitCount =
       Int64(pendingProgress.count) +
       Int64(pendingStudyMaterials.count) +
       subjectProgressUnits +
       assignmentProgressUnits +
-      4
+      5
 
     let childProgress = { (units: Int64) in
       Progress(totalUnitCount: -1, parent: progress, pendingUnitCount: units)
     }
 
+    let recentMistakes = getRecentMistakeTimes()
     if !quick {
       // Clear the sync table before doing anything else. This forces us to re-download all
       // assignments and subjects.
@@ -1099,19 +1502,59 @@ private func postNotificationOnMainQueue(_ notification: Notification.Name) {
       fetchSubjects(progress: childProgress(subjectProgressUnits)),
     ]).then { _ in
       when(fulfilled: [
+        // progress.totalUnitCount takes into account the items in this section when
+        // calculating the total things that must be completed.
+        // assignmentProgressUnits is accounted for already, but the other items
+        // (e.g. self.fetchStudyMaterials) need to be manually counted up and manually
+        // added to progress.totalUnitCount. So, if you add/remove items to this section,
+        // make sure also to update the calculations for progress.totalUnitCount.
         self.fetchAssignments(progress: childProgress(assignmentProgressUnits)),
         self.fetchStudyMaterials(progress: childProgress(1)),
         self.fetchUserInfo(progress: childProgress(1)),
         self.fetchLevelProgression(progress: childProgress(1)),
         self.fetchVoiceActors(progress: childProgress(1)),
+        self.fetchReviewStatistics(progress: childProgress(1)),
       ])
     }.ensure {
+      // we need to make sure that our current, local batch of recent mistakes go up to the cloud
+      let mergedMistakes = RecentMistakeHandler.mergeMistakes(original: recentMistakes,
+                                                              other: self.recentMistakeHandler
+                                                                .getCloudMistakes())
+      self.recentMistakeHandler.uploadMistakesToCloud(mistakes: mergedMistakes)
+
+      if !quick && recentMistakes.count != 0 {
+        // re-insert recent mistakes into database
+        self.db.inDatabase { db in
+          recentMistakes.forEach { item in
+            db
+              .mustExecuteUpdate("UPDATE subject_progress SET last_mistake_time = ? WHERE id = ?",
+                                 args: [
+                                   self.dateFormatter.string(from: item.value),
+                                   item.key,
+                                 ])
+          }
+        }
+      }
+
       self._availableSubjects.invalidate()
       self._srsCategoryCounts.invalidate()
+      self._apprenticeCount.invalidate()
+      self._recentLessonCount.invalidate()
+      self._leechCount.invalidate()
       postNotificationOnMainQueue(.lccUserInfoChanged)
 
-      self.busy = false
+      self.busySyncing = false
       progress.completedUnitCount = progress.totalUnitCount
+      if self.gotRecentMistakesCloudNotificationWhileSyncing {
+        // recent mistake data was updated while we were busy doing other syncing,
+        // so let's make sure to grab the latest data from the cloud now that we're done syncing
+        // and update our local data.
+        // (subject_progress is being updated/rebuilt during sync,
+        // so we don't want to touch it during with data from the cloud until the
+        // subject_progress is done updating)
+        self.updateRecentMistakesFromCloud(skipReuploadToCloud: false)
+        self.gotRecentMistakesCloudNotificationWhileSyncing = false
+      }
     }.catch(handleError)
   }
 
@@ -1120,6 +1563,14 @@ private func postNotificationOnMainQueue(_ notification: Notification.Name) {
       db.mustExecuteStatements(kClearAllData)
     }
     _maxLevelGrantedBySubscription.invalidate()
+    _pendingProgressCount.invalidate()
+    _pendingStudyMaterialsCount.invalidate()
+    _availableSubjects.invalidate()
+    _srsCategoryCounts.invalidate()
+    _guruKanjiCount.invalidate()
+    _apprenticeCount.invalidate()
+    _recentLessonCount.invalidate()
+    _leechCount.invalidate()
   }
 
   func clearAllDataAndClose() {

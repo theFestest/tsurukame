@@ -1,4 +1,4 @@
-// Copyright 2023 David Sansome
+// Copyright David Sansome
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -15,10 +15,14 @@
 import Foundation
 import UIKit
 
-class ReviewSettingsViewController: UITableViewController, TKMViewController {
+class ReviewSettingsViewController: SettingsTableViewController, TKMViewController {
   private var services: TKMServices!
   private var model: TableModel?
+  private var reviewItemsLimitSelector: IndexPath!
   private var groupMeaningReadingIndexPath: IndexPath?
+  private var nonBackToBackBatchSizeIndexPath: IndexPath?
+  private var ankiModeTaskTypeIndexPath: IndexPath?
+  private var ankiModeCombineReadingMeaningIndexPath: IndexPath?
 
   func setup(services: TKMServices) {
     self.services = services
@@ -36,166 +40,271 @@ class ReviewSettingsViewController: UITableViewController, TKMViewController {
   }
 
   private func rerender() {
+    // Ensure combine option is disabled if task type is not "both"
+    if Settings.ankiModeTaskType != .both {
+      Settings.ankiModeCombineReadingMeaning = false
+    }
+
     let model = MutableTableModel(tableView: tableView)
 
-    model.addSection()
+    model.add(section: "Review session")
+    model.add(SwitchModelItem(style: .subtitle,
+                              title: "Review items in batches",
+                              subtitle: "Limit the number of items in review sessions",
+                              on: Settings
+                                .reviewItemsLimitEnabled) { [unowned self] in
+        reviewItemsLimitSwitchChanged($0)
+      })
+    reviewItemsLimitSelector = model.add(BasicModelItem(style: .value1,
+                                                        title: "Batch size",
+                                                        subtitle: "\(Settings.reviewItemsLimit.description)",
+                                                        accessoryType: .disclosureIndicator) {
+                                           [unowned self] in self.didTapReviewItemsLimit()
+                                         },
+                                         hidden: !Settings
+                                           .reviewItemsLimitEnabled)
+
+    model.add(BasicModelItem(style: .value1,
+                             title: "Leech threshold",
+                             subtitle: leechThresholdValueText,
+                             accessoryType: .disclosureIndicator) { [unowned self] in self
+        .didTapLeechThreshold()
+      })
+
+    model.add(section: "Order")
     model.add(BasicModelItem(style: .value1,
                              title: "Order",
                              subtitle: reviewOrderValueText,
-                             accessoryType: .disclosureIndicator,
-                             target: self,
-                             action: #selector(didTapReviewOrder(_:))))
+                             accessoryType: .disclosureIndicator) { [unowned self] in self
+        .didTapReviewOrder()
+      })
+
     model.add(BasicModelItem(style: .value1,
                              title: "Subject Order",
                              subtitle: secondaryReviewOrderValueText,
-                             accessoryType: .disclosureIndicator,
-                             target: self,
-                             action: #selector(didTapSecondaryReviewOrder(_:))))
+                             accessoryType: .disclosureIndicator) { [unowned self] in self
+        .didTapSecondaryReviewOrder()
+      })
+
     model.add(SwitchModelItem(style: .subtitle,
                               title: "Back-to-back",
-                              subtitle: "Group Meaning and Reading together",
-                              on: Settings.groupMeaningReading,
-                              target: self,
-                              action: #selector(groupMeaningReadingSwitchChanged(_:))))
+                              subtitle: "Group meaning and reading together",
+                              on: Settings
+                                .groupMeaningReading) { [unowned self] in
+        groupMeaningReadingSwitchChanged($0)
+      })
     groupMeaningReadingIndexPath = model.add(BasicModelItem(style: .value1,
                                                             title: "Back-to-back order",
                                                             subtitle: taskOrderValueText,
-                                                            accessoryType: .disclosureIndicator,
-                                                            target: self,
-                                                            action: #selector(didTapTaskOrder(_:))),
+                                                            accessoryType: .disclosureIndicator) { [
+                                               unowned self
+                                             ] in
+                                               self.didTapTaskOrder()
+                                             },
                                              hidden:!Settings
                                                .groupMeaningReading)
+    nonBackToBackBatchSizeIndexPath = model.add(BasicModelItem(style: .value1,
+                                                               title: "Reviews between meaning & reading",
+                                                               subtitle: "\(Settings.reviewBatchSize.description)",
+                                                               accessoryType: .disclosureIndicator) {
+                                                  [unowned self] in self.didTapReviewBatchSize()
+                                                },
+                                                hidden: Settings.groupMeaningReading)
     model.add(BasicModelItem(style: .value1,
-                             title: "Batch size",
-                             subtitle: "\(Settings.reviewBatchSize.description)",
-                             accessoryType: .disclosureIndicator,
-                             target: self,
-                             action: #selector(didTapReviewBatchSize(_:))))
+                             title: "Repeat incorrect answers",
+                             subtitle: incorrectAnswerReturnDelayValueText,
+                             accessoryType: .disclosureIndicator) { [unowned self] in self
+        .didTapIncorrectAnswerReturnDelay()
+      })
 
     model.add(section: "Display")
-    model.add(SwitchModelItem(style: .subtitle,
-                              title: "Show SRS level indicator",
-                              subtitle: nil,
-                              on: Settings.showSRSLevelIndicator,
-                              target: self,
-                              action: #selector(showSRSLevelIndicatorSwitchChanged(_:))))
+    model.add(BasicModelItem(style: .value1,
+                             title: "SRS level indicator",
+                             subtitle: Settings.srsLevelIndicatorStyle.description,
+                             accessoryType: .disclosureIndicator) { [unowned self] in
+        self.didTapSRSLevelIndicator()
+      })
     model.add(BasicModelItem(style: .default,
                              title: "Fonts",
                              subtitle: nil,
-                             accessoryType: .disclosureIndicator,
-                             target: self,
-                             action: #selector(didTapFonts(_:))))
+                             accessoryType: .disclosureIndicator) { [unowned self] in self
+        .didTapFonts()
+      })
     model.add(BasicModelItem(style: .value1,
                              title: "Font size",
                              subtitle: fontSizeValueText,
-                             accessoryType: .disclosureIndicator,
-                             target: self,
-                             action: #selector(fontSizeChanged(_:))))
+                             accessoryType: .disclosureIndicator) { [unowned self] in self
+        .fontSizeChanged()
+      })
+    model.add(SwitchModelItem(style: .subtitle,
+                              title: "Show minutes for next level-up review",
+                              subtitle: nil,
+                              on: Settings
+                                .showMinutesForNextLevelUpReview) { [unowned self] in
+        showMinutesForNextLevelUpReview($0)
+      })
+    model.add(SwitchModelItem(style: .subtitle,
+                              title: "Show review accuracy",
+                              subtitle: "The percentage of correct answers shown while reviewing",
+                              on: Settings.showReviewAccuracy) {
+        Settings.showReviewAccuracy = $0.isOn
+      })
+    #if !targetEnvironment(macCatalyst)
+      if !ProcessInfo.processInfo.isiOSAppOnMac {
+        let isPad = UIDevice.current.userInterfaceIdiom == .pad
+        let supportsLiveActivities: Bool
+        if isPad {
+          if #available(iOS 17.0, *) { supportsLiveActivities = true }
+          else { supportsLiveActivities = false }
+        } else {
+          if #available(iOS 16.2, *) { supportsLiveActivities = true }
+          else { supportsLiveActivities = false }
+        }
+        if supportsLiveActivities, #available(iOS 16.2, *) {
+          let subtitle = isPad
+            ? "Show progress on the Lock Screen"
+            : "Show progress on the Lock Screen and Dynamic Island"
+          model.add(SwitchModelItem(style: .subtitle,
+                                    title: "Live Activity",
+                                    subtitle: subtitle,
+                                    on: Settings.reviewLiveActivity) { [unowned self] in
+              reviewLiveActivitySwitchChanged($0)
+            })
+        }
+      }
+    #endif
 
     model.add(section: "Answers & marking")
-    let keyboardSwitchItem = SwitchModelItem(style: .subtitle,
-                                             title: "Switch to Japanese keyboard",
-                                             subtitle: "Automatically switch to a Japanese keyboard to type reading answers",
-                                             on: Settings.autoSwitchKeyboard,
-                                             target: self,
-                                             action: #selector(autoSwitchKeyboardSwitchChanged(_:)))
-    keyboardSwitchItem.numberOfSubtitleLines = 0
-    model.add(keyboardSwitchItem)
-    let revealAnswerItem = SwitchModelItem(style: .subtitle,
-                                           title: "Reveal answer automatically",
-                                           subtitle: nil,
-                                           on: Settings.showAnswerImmediately,
-                                           target: self,
-                                           action: #selector(showAnswerImmediatelySwitchChanged(_:)))
-    revealAnswerItem.numberOfSubtitleLines = 0
-    model.add(revealAnswerItem)
-    let fullAnswerItem = SwitchModelItem(style: .subtitle,
-                                         title: "Reveal full answer",
-                                         subtitle: "Instead of hiding behind a 'Show more information' button",
-                                         on: Settings.showFullAnswer, target: self,
-                                         action: #selector(showFullAnswerSwitchChanged(_:)))
-    fullAnswerItem.numberOfSubtitleLines = 0
-    model.add(fullAnswerItem)
+    model.add(SwitchModelItem(style: .subtitle,
+                              title: "Switch to Japanese keyboard",
+                              subtitle: "Automatically switch to a Japanese keyboard to type reading answers",
+                              on: Settings
+                                .autoSwitchKeyboard) { [unowned self] in
+        autoSwitchKeyboardSwitchChanged($0)
+      })
+    model.add(SwitchModelItem(style: .subtitle,
+                              title: "Reveal answer automatically",
+                              subtitle: nil,
+                              on: Settings
+                                .showAnswerImmediately) { [unowned self] in
+        showAnswerImmediatelySwitchChanged($0)
+      })
+    model.add(SwitchModelItem(style: .subtitle,
+                              title: "Reveal full answer",
+                              subtitle: "Instead of hiding behind a 'Show more information' button",
+                              on: Settings
+                                .showFullAnswer) { [unowned self] in showFullAnswerSwitchChanged($0)
+      })
     model.add(SwitchModelItem(style: .subtitle,
                               title: "Exact match",
                               subtitle: "Requires typing in answers exactly correct",
-                              on: Settings.exactMatch,
-                              target: self,
-                              action: #selector(exactMatchSwitchChanged(_:))))
+                              on: Settings
+                                .exactMatch) { [unowned self] in exactMatchSwitchChanged($0) })
     model.add(SwitchModelItem(style: .subtitle,
                               title: "Allow cheating",
                               subtitle: "Ignore Typos and Add Synonym",
-                              on: Settings.enableCheats,
-                              target: self,
-                              action: #selector(enableCheatsSwitchChanged(_:))))
+                              on: Settings
+                                .enableCheats) { [unowned self] in enableCheatsSwitchChanged($0) })
     model.add(SwitchModelItem(style: .default,
                               title: "Allow skipping",
                               subtitle: nil,
-                              on: Settings.allowSkippingReviews,
-                              target: self,
-                              action: #selector(allowSkippingReviewsSwitchChanged(_:))))
+                              on: Settings
+                                .allowSkippingReviews) { [unowned self] in
+        allowSkippingReviewsSwitchChanged($0)
+      })
 
-    let minimizeReviewPenaltyItem = SwitchModelItem(style: .subtitle,
-                                                    title: "Minimize review penalty",
-                                                    subtitle:
-                                                    "Treat reviews answered incorrect multiple times as if answered incorrect once",
-                                                    on: Settings.minimizeReviewPenalty,
-                                                    target: self,
-                                                    action: #selector(minimizeReviewPenaltySwitchChanged(_:)))
-    minimizeReviewPenaltyItem.numberOfSubtitleLines = 0
-    model.add(minimizeReviewPenaltyItem)
+    model.add(SwitchModelItem(style: .subtitle,
+                              title: "Minimize review penalty",
+                              subtitle:
+                              "Treat reviews answered incorrect multiple times as if answered incorrect once",
+                              on: Settings
+                                .minimizeReviewPenalty) { [unowned self] in
+        minimizeReviewPenaltySwitchChanged($0)
+      })
     model.add(SwitchModelItem(style: .subtitle,
                               title: "Anki mode",
                               subtitle: "Do reviews without typing answers",
-                              on: Settings.ankiMode,
-                              target: self,
-                              action: #selector(ankiModeSwitchChanged(_:))))
+                              on: Settings.ankiMode) { [unowned self] in ankiModeSwitchChanged($0)
+      })
+
+    ankiModeTaskTypeIndexPath = model.add(BasicModelItem(style: .value1,
+                                                         title: "Anki mode applies to",
+                                                         subtitle: Settings.ankiModeTaskType
+                                                           .description,
+                                                         accessoryType: .disclosureIndicator) {
+                                            [unowned self] in self.didTapAnkiModeTaskType()
+                                          },
+                                          hidden: !Settings.ankiMode)
+
+    let ankiModeCombineReadingMeaning = SwitchModelItem(style: .subtitle,
+                                                        title: "Combine Reading + Meaning",
+                                                        subtitle: "Only one review for reading and meaning with Anki mode enabled",
+                                                        on: Settings
+                                                          .ankiModeCombineReadingMeaning) { [
+      unowned self
+    ] in
+      ankiModeCombineReadingMeaningSwitchChanged($0)
+    }
+    ankiModeCombineReadingMeaningIndexPath = model.add(ankiModeCombineReadingMeaning,
+                                                       hidden: !Settings.ankiMode || Settings
+                                                         .ankiModeTaskType != .both)
 
     model.add(section: "Audio")
     model.add(SwitchModelItem(style: .subtitle,
                               title: "Play audio automatically",
                               subtitle: "When you answer correctly",
-                              on: Settings.playAudioAutomatically,
-                              target: self,
-                              action: #selector(playAudioAutomaticallySwitchChanged(_:))))
+                              on: Settings
+                                .playAudioAutomatically) { [unowned self] in
+        playAudioAutomaticallySwitchChanged($0)
+      })
+    model.add(SwitchModelItem(style: .subtitle,
+                              title: "Interrupt background audio",
+                              subtitle: "When answer is played automatically",
+                              on: Settings
+                                .interruptBackgroundAudio) { [unowned self] in
+        interruptBackgroundAudioSwitchChanged($0)
+      })
     model.add(BasicModelItem(style: .default,
                              title: "Offline audio",
                              subtitle: nil,
-                             accessoryType: .disclosureIndicator,
-                             target: self,
-                             action: #selector(didTapOfflineAudio(_:))))
+                             accessoryType: .disclosureIndicator) { [unowned self] in self
+        .didTapOfflineAudio()
+      })
 
     model.add(section: "Animations")
     model.add(SwitchModelItem(style: .default,
                               title: "Particle explosion",
                               subtitle: nil,
-                              on: Settings.animateParticleExplosion,
-                              target: self,
-                              action: #selector(animateParticleExplosionSwitchChanged(_:))))
+                              on: Settings
+                                .animateParticleExplosion) { [unowned self] in
+        animateParticleExplosionSwitchChanged($0)
+      })
     model.add(SwitchModelItem(style: .default,
                               title: "Level up popup",
                               subtitle: nil,
-                              on: Settings.animateLevelUpPopup,
-                              target: self,
-                              action: #selector(animateLevelUpPopupSwitchChanged(_:))))
+                              on: Settings
+                                .animateLevelUpPopup) { [unowned self] in
+        animateLevelUpPopupSwitchChanged($0)
+      })
     model.add(SwitchModelItem(style: .default,
                               title: "+1",
                               subtitle: nil,
-                              on: Settings.animatePlusOne,
-                              target: self,
-                              action: #selector(animatePlusOneSwitchChanged(_:))))
+                              on: Settings
+                                .animatePlusOne) { [unowned self] in animatePlusOneSwitchChanged($0)
+      })
 
     self.model = model
+    styleRows(model)
     model.reloadTable()
   }
 
   override func prepare(for segue: UIStoryboardSegue, sender _: Any?) {
-    switch segue.identifier {
-    case "fonts":
+    switch StoryboardSegue.ReviewSettings(segue) {
+    case .fonts:
       let vc = segue.destination as! FontsViewController
       vc.setup(services: services)
 
-    case "offlineAudio":
+    case .offlineAudio:
       let vc = segue.destination as! OfflineAudioViewController
       vc.setup(services: services)
 
@@ -218,6 +327,14 @@ class ReviewSettingsViewController: UITableViewController, TKMViewController {
     Settings.meaningFirst ? "Meaning first" : "Reading first"
   }
 
+  private var leechThresholdValueText: String {
+    Settings.leechThreshold.description
+  }
+
+  private var incorrectAnswerReturnDelayValueText: String {
+    incorrectAnswerReturnDelayName(Settings.incorrectAnswerReturnDelay)
+  }
+
   private var fontSizeValueText: String {
     if Settings.fontSize != 0.0 {
       return "\(Int(Settings.fontSize * 100))%"
@@ -227,54 +344,82 @@ class ReviewSettingsViewController: UITableViewController, TKMViewController {
 
   // MARK: - Switch change handlers
 
-  @objc private func animateParticleExplosionSwitchChanged(_ switchView: UISwitch) {
+  private func animateParticleExplosionSwitchChanged(_ switchView: UISwitch) {
     Settings.animateParticleExplosion = switchView.isOn
   }
 
-  @objc private func animateLevelUpPopupSwitchChanged(_ switchView: UISwitch) {
+  private func animateLevelUpPopupSwitchChanged(_ switchView: UISwitch) {
     Settings.animateLevelUpPopup = switchView.isOn
   }
 
-  @objc private func animatePlusOneSwitchChanged(_ switchView: UISwitch) {
+  private func animatePlusOneSwitchChanged(_ switchView: UISwitch) {
     Settings.animatePlusOne = switchView.isOn
   }
 
-  @objc private func groupMeaningReadingSwitchChanged(_ switchView: UISwitch) {
+  private func groupMeaningReadingSwitchChanged(_ switchView: UISwitch) {
     Settings.groupMeaningReading = switchView.isOn
     if let groupMeaningReadingIndexPath = groupMeaningReadingIndexPath {
       model?.setIndexPath(groupMeaningReadingIndexPath, hidden: !switchView.isOn)
     }
+    if let nonBackToBackBatchSizeIndexPath = nonBackToBackBatchSizeIndexPath {
+      model?.setIndexPath(nonBackToBackBatchSizeIndexPath, hidden: switchView.isOn)
+    }
   }
 
-  @objc private func showAnswerImmediatelySwitchChanged(_ switchView: UISwitch) {
+  private func reviewItemsLimitSwitchChanged(_ switchView: UISwitch) {
+    Settings.reviewItemsLimitEnabled = switchView.isOn
+    model?.setIndexPath(reviewItemsLimitSelector, hidden: !switchView.isOn)
+  }
+
+  private func showAnswerImmediatelySwitchChanged(_ switchView: UISwitch) {
     Settings.showAnswerImmediately = switchView.isOn
   }
 
-  @objc private func showFullAnswerSwitchChanged(_ switchView: UISwitch) {
+  private func showFullAnswerSwitchChanged(_ switchView: UISwitch) {
     Settings.showFullAnswer = switchView.isOn
   }
 
-  @objc private func allowSkippingReviewsSwitchChanged(_ switchView: UISwitch) {
+  private func allowSkippingReviewsSwitchChanged(_ switchView: UISwitch) {
     Settings.allowSkippingReviews = switchView.isOn
   }
 
-  @objc private func minimizeReviewPenaltySwitchChanged(_ switchView: UISwitch) {
+  private func minimizeReviewPenaltySwitchChanged(_ switchView: UISwitch) {
     Settings.minimizeReviewPenalty = switchView.isOn
   }
 
-  @objc private func exactMatchSwitchChanged(_ switchView: UISwitch) {
+  private func exactMatchSwitchChanged(_ switchView: UISwitch) {
     Settings.exactMatch = switchView.isOn
   }
 
-  @objc private func enableCheatsSwitchChanged(_ switchView: UISwitch) {
+  private func enableCheatsSwitchChanged(_ switchView: UISwitch) {
     Settings.enableCheats = switchView.isOn
   }
 
-  @objc private func showSRSLevelIndicatorSwitchChanged(_ switchView: UISwitch) {
-    Settings.showSRSLevelIndicator = switchView.isOn
+  private func showMinutesForNextLevelUpReview(_ switchView: UISwitch) {
+    Settings.showMinutesForNextLevelUpReview = switchView.isOn
   }
 
-  @objc private func autoSwitchKeyboardSwitchChanged(_ switchView: UISwitch) {
+  #if !targetEnvironment(macCatalyst)
+    @available(iOS 16.2, *)
+    private func reviewLiveActivitySwitchChanged(_ switchView: UISwitch) {
+      if switchView.isOn, !ReviewLiveActivityManager.areActivitiesEnabled {
+        let message = "Live Activities are disabled for Tsurukame.\nEnable them in the Settings " +
+          "app under Tsurukame ⮕ Live Activities."
+        let ac = UIAlertController(title: "Live Activities disabled", message: message,
+                                   preferredStyle: .alert)
+        ac.addAction(UIAlertAction(title: "Close", style: .cancel, handler: nil))
+        present(ac, animated: true, completion: nil)
+        switchView.isOn = false
+        return
+      }
+      Settings.reviewLiveActivity = switchView.isOn
+      if !switchView.isOn {
+        ReviewLiveActivityManager.shared.end()
+      }
+    }
+  #endif
+
+  private func autoSwitchKeyboardSwitchChanged(_ switchView: UISwitch) {
     if switchView.isOn, AnswerTextField.japaneseTextInputMode == nil {
       // The user wants a Japanese keyboard but they don't have one installed.
       let device = UIDevice.current.model
@@ -290,61 +435,182 @@ class ReviewSettingsViewController: UITableViewController, TKMViewController {
     Settings.autoSwitchKeyboard = switchView.isOn
   }
 
-  @objc private func ankiModeSwitchChanged(_ switchView: UISwitch) {
+  private func ankiModeSwitchChanged(_ switchView: UISwitch) {
     Settings.ankiMode = switchView.isOn
+    Settings.ankiModeCombineReadingMeaning = false
+    if let indexPath = ankiModeTaskTypeIndexPath {
+      model?.setIndexPath(indexPath, hidden: !switchView.isOn)
+    }
+    if let indexPath = ankiModeCombineReadingMeaningIndexPath {
+      model?.setIndexPath(indexPath, hidden: !switchView.isOn || Settings.ankiModeTaskType != .both)
+    }
   }
 
-  @objc private func playAudioAutomaticallySwitchChanged(_ switchView: UISwitch) {
+  private func ankiModeCombineReadingMeaningSwitchChanged(_ switchView: UISwitch) {
+    Settings.ankiModeCombineReadingMeaning = switchView.isOn
+  }
+
+  private func playAudioAutomaticallySwitchChanged(_ switchView: UISwitch) {
     Settings.playAudioAutomatically = switchView.isOn
+  }
+
+  private func interruptBackgroundAudioSwitchChanged(_ switchView: UISwitch) {
+    Settings.interruptBackgroundAudio = switchView.isOn
   }
 
   // MARK: - Tap handlers
 
-  @objc private func didTapReviewBatchSize(_: BasicModelItem) {
-    let vc = SettingChoiceListViewController(setting: Settings.$reviewBatchSize,
-                                             title: "Review Batch Size",
-                                             helpText: "Set the review queue size.")
-    vc.addChoicesFromRange(3 ... 10, suffix: " reviews")
-    navigationController?.pushViewController(vc, animated: true)
+  private func didTapReviewBatchSize() {
+    navigationController?.pushViewController(makeReviewBatchSizeViewController(), animated: true)
   }
 
-  @objc private func fontSizeChanged(_: BasicModelItem) {
-    let vc = SettingChoiceListViewController(setting: Settings.$fontSize, title: "Font Size")
-    for size in stride(from: 1.0, through: 2.5, by: 0.25) {
-      let percent = Int((size * 100).rounded())
-      vc.addChoice(name: "\(percent)%", value: Float(size))
-    }
-    navigationController?.pushViewController(vc, animated: true)
+  private func didTapIncorrectAnswerReturnDelay() {
+    navigationController?.pushViewController(makeIncorrectAnswerReturnDelayViewController(),
+                                             animated: true)
   }
 
-  @objc private func didTapReviewOrder(_: BasicModelItem) {
-    let vc = SettingChoiceListViewController(setting: Settings.$reviewOrder, title: "Review Order")
-    vc.addChoicesFromEnum()
-    navigationController?.pushViewController(vc, animated: true)
+  private func didTapReviewItemsLimit() {
+    navigationController?.pushViewController(makeReviewItemsLimitViewController(), animated: true)
   }
 
-  @objc private func didTapSecondaryReviewOrder(_: BasicModelItem) {
-    let vs = SettingChoiceListViewController(setting: Settings.$secondaryReviewOrder,
-                                             title: "Review Subject Order")
-    vs.addChoicesFromEnum()
-    navigationController?.pushViewController(vs, animated: true)
+  private func fontSizeChanged() {
+    navigationController?.pushViewController(makeFontSizeViewController(), animated: true)
   }
 
-  @objc private func didTapFonts(_: BasicModelItem) {
-    performSegue(withIdentifier: "fonts", sender: self)
+  private func didTapLeechThreshold() {
+    navigationController?.pushViewController(makeLeechThresholdViewController(), animated: true)
   }
 
-  @objc private func didTapTaskOrder(_: BasicModelItem) {
-    let vc = SettingChoiceListViewController(setting: Settings.$meaningFirst,
-                                             title: "Back-to-back Order")
-    vc.addChoices([
-      "Meaning then Reading": true,
-      "Reading then Meaning": false,
-    ])
-    navigationController?.pushViewController(vc, animated: true)
+  private func didTapReviewOrder() {
+    navigationController?.pushViewController(makeReviewOrderViewController(), animated: true)
   }
 
-  @objc private func didTapOfflineAudio(_: Any?) {
-    performSegue(withIdentifier: "offlineAudio", sender: self)
+  private func didTapSecondaryReviewOrder() {
+    navigationController?.pushViewController(makeSecondaryReviewOrderViewController(),
+                                             animated: true)
   }
+
+  private func didTapFonts() {
+    perform(segue: StoryboardSegue.ReviewSettings.fonts, sender: self)
+  }
+
+  private func didTapTaskOrder() {
+    navigationController?.pushViewController(makeTaskOrderViewController(), animated: true)
+  }
+
+  private func didTapOfflineAudio() {
+    perform(segue: StoryboardSegue.ReviewSettings.offlineAudio, sender: self)
+  }
+
+  private func didTapSRSLevelIndicator() {
+    navigationController?.pushViewController(makeSRSLevelIndicatorViewController(), animated: true)
+  }
+
+  private func didTapAnkiModeTaskType() {
+    navigationController?.pushViewController(makeAnkiModeTaskTypeViewController(), animated: true)
+  }
+}
+
+func makeSRSLevelIndicatorViewController() -> UIViewController {
+  let vc = SettingChoiceListViewController(setting: Settings.$srsLevelIndicatorStyle,
+                                           title: "SRS Level Indicator",
+                                           helpText: "Shows the SRS stage of each item during reviews, either as a labelled bubble or as coloured dots.")
+  vc.addChoicesFromEnum()
+  return vc
+}
+
+func makeFontSizeViewController() -> UIViewController {
+  let vc = SettingChoiceListViewController(setting: Settings.$fontSize, title: "Font Size")
+  for size in stride(from: 1.0, through: 2.5, by: 0.25) {
+    let percent = Int((size * 100).rounded())
+    vc.addChoice(name: "\(percent)%", value: Float(size))
+  }
+  return vc
+}
+
+func makeReviewBatchSizeViewController() -> UIViewController {
+  let name = "Reviews Between Meaning & Reading"
+  let description =
+    "The \"\(name)\" setting is ONLY used when \"back-to-back\" reviews are disabled.\n\n" +
+    "When \"back-to-back\" reviews are disabled, you might be asked to review the meaning of an item and then " +
+
+    "later after reviewing some other items, be asked to review the reading of that item. \nThe \"\(name)\" setting " +
+
+    "controls the number of different review items you can encounter between reviewing the reading and " +
+
+    "meaning for a given item."
+  let vc = SettingChoiceListViewController(setting: Settings.$reviewBatchSize,
+                                           title: name,
+                                           helpText: description)
+  vc.addChoicesFromRange(3 ... 10, suffix: " reviews")
+  return vc
+}
+
+func incorrectAnswerReturnDelayName(_ delay: Int) -> String {
+  switch delay {
+  case 0: return "Immediately"
+  case 1: return "After 1 item"
+  default: return "After \(delay) items"
+  }
+}
+
+func makeIncorrectAnswerReturnDelayViewController() -> UIViewController {
+  let vc =
+    SettingChoiceListViewController(setting: Settings.$incorrectAnswerReturnDelay,
+                                    title: "Repeat Incorrect Answers",
+                                    helpText: "When you get an item wrong, this is how many other items you'll be asked about before that item comes back.\n\n" +
+                                      "Choose \"Immediately\" to be asked the same item again straight away, so you can retype the correct answer.")
+  for delay in 0 ... 10 {
+    vc.addChoice(name: incorrectAnswerReturnDelayName(delay), value: delay)
+  }
+  return vc
+}
+
+func makeReviewItemsLimitViewController() -> UIViewController {
+  let vc = SettingChoiceListViewController(setting: Settings.$reviewItemsLimit,
+                                           title: "Review Batch Size",
+                                           helpText: "Set the number of items to review in a session.")
+  let defaultChoices = [5, 10, 15, 20, 25, 30, 50, 75, 100]
+  vc.addChoicesFromRange(defaultChoices, suffix: " reviews")
+  return vc
+}
+
+func makeLeechThresholdViewController() -> UIViewController {
+  let vc = SettingChoiceListViewController(setting: Settings.$leechThreshold,
+                                           title: "Leech Threshold",
+                                           helpText: "Leeches are the items that you regularly get wrong. The lower the leech threshold value, the more items will be considered leeches. Leeches are considered a leech if (incorrect / currentStreak^1.5 >= threshold) is true.")
+  for threshold in stride(from: 1.0, through: 5.0, by: 0.25) {
+    vc.addChoice(name: "\(threshold)", value: Float(threshold))
+  }
+  return vc
+}
+
+func makeReviewOrderViewController() -> UIViewController {
+  let vc = SettingChoiceListViewController(setting: Settings.$reviewOrder, title: "Review Order")
+  vc.addChoicesFromEnum()
+  return vc
+}
+
+private func makeSecondaryReviewOrderViewController() -> UIViewController {
+  let vs = SettingChoiceListViewController(setting: Settings.$secondaryReviewOrder,
+                                           title: "Review Subject Order")
+  vs.addChoicesFromEnum()
+  return vs
+}
+
+func makeTaskOrderViewController() -> UIViewController {
+  let vc = SettingChoiceListViewController(setting: Settings.$meaningFirst,
+                                           title: "Back-to-back Order")
+  vc.addChoices([
+    "Meaning then Reading": true,
+    "Reading then Meaning": false,
+  ])
+  return vc
+}
+
+func makeAnkiModeTaskTypeViewController() -> UIViewController {
+  let vc = SettingChoiceListViewController(setting: Settings.$ankiModeTaskType,
+                                           title: "Anki Mode Applies To")
+  vc.addChoicesFromEnum()
+  return vc
 }

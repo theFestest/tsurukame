@@ -1,4 +1,4 @@
-// Copyright 2022 David Sansome
+// Copyright David Sansome
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -16,24 +16,22 @@ import Foundation
 import Reachability
 import WaniKaniAPI
 
-@objc
-@objcMembers
-class TKMServices: NSObject {
-  let reachability: Reachability
-  let fontLoader: FontLoader
+class TKMServices {
+  let reachability: Reachability = .forInternetConnection()
+  let fontLoader: FontLoader = .init()
 
   private(set) var offlineAudio: OfflineAudio!
   private(set) var audio: Audio!
+  private(set) var radicalCharacterImages: RadicalCharacterImages!
+  private(set) var radicalMnemonicImages: RadicalMnemonicImages!
+
   var client: WaniKaniAPIClient!
   var localCachingClient: LocalCachingClient!
 
-  override init() {
-    reachability = Reachability.forInternetConnection()
-    fontLoader = FontLoader()
-
-    super.init()
-
+  init() {
     offlineAudio = OfflineAudio(services: self)
     audio = Audio(services: self)
+    radicalCharacterImages = RadicalCharacterImages(services: self)
+    radicalMnemonicImages = RadicalMnemonicImages(services: self)
   }
 }

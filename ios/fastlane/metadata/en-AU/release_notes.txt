@@ -1,1 +1,6 @@
-Compatibility with the upcoming Wanikani kana-only vocab feature.
+Bugfixes:
+- Smoother transition between English and Japanese keyboards.
+- Better search bar appearance (especially on iPad).
+
+Other changes:
+- Remove username/password login at Wanikani's request.

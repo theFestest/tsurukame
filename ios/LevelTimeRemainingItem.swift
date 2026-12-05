@@ -1,4 +1,4 @@
-// Copyright 2023 David Sansome
+// Copyright David Sansome
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -16,7 +16,7 @@ import Foundation
 import WaniKaniAPI
 
 func createLevelTimeRemainingItem(services: TKMServices,
-                                  currentLevelAssignments: [TKMAssignment]) -> TKMModelItem {
+                                  currentLevelAssignments: [TKMAssignment]) -> TableModelItem {
   let (finish, isEstimate) = calculateLevelTimeRemaining(services: services,
                                                          currentLevelAssignments: currentLevelAssignments)
 

@@ -1,4 +1,4 @@
-// Copyright 2022 David Sansome
+// Copyright David Sansome
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -52,6 +52,8 @@ class LessonsViewController: UIViewController, UIPageViewControllerDataSource,
     }
     pageControl.setSubjects(subjects)
 
+    styleRoundBackButton(backButton, in: view)
+
     // Add it as a child view controller, below the back button.
     addChild(pageController)
     view.insertSubview(pageController.view, belowSubview: backButton)
@@ -75,7 +77,7 @@ class LessonsViewController: UIViewController, UIPageViewControllerDataSource,
   override func viewDidLayoutSubviews() {
     super.viewDidLayoutSubviews()
 
-    let safeArea = view.frame.inset(by: view.tkm_safeAreaInsets)
+    let safeArea = view.frame.inset(by: view.safeAreaInsets)
     let pageControlSize = pageControl.sizeThatFits(CGSize(width: view.frame.size.width, height: 0))
     let pageControlFrame = CGRect(x: safeArea.minX, y: safeArea.maxY - pageControlSize.height,
                                   width: safeArea.size.width,
@@ -128,8 +130,7 @@ class LessonsViewController: UIViewController, UIPageViewControllerDataSource,
   private func createViewController(index: Int) -> UIViewController? {
     if index == items.count {
       if reviewViewController == nil {
-        reviewViewController = storyboard!
-          .instantiateViewController(withIdentifier: "reviewViewController") as? ReviewViewController
+        reviewViewController = StoryboardScene.Review.initialScene.instantiate()
         reviewViewController?.setup(services: services, items: items, showMenuButton: false,
                                     showSubjectHistory: false, delegate: self)
       }
@@ -140,8 +141,7 @@ class LessonsViewController: UIViewController, UIPageViewControllerDataSource,
 
     let item = items[index]
     if let subject = services.localCachingClient.getSubject(id: item.assignment.subjectID) {
-      let vc = storyboard?
-        .instantiateViewController(withIdentifier: "subjectDetailsViewController") as! SubjectDetailsViewController
+      let vc = StoryboardScene.SubjectDetails.initialScene.instantiate()
       vc.setup(services: services, subject: subject, showHints: true, hideBackButton: true,
                index: index)
       return vc

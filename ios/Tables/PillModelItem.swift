@@ -1,4 +1,4 @@
-// Copyright 2022 David Sansome
+// Copyright David Sansome
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -14,7 +14,7 @@
 
 import Foundation
 
-class PillModelItem: NSObject, TKMModelItem {
+class PillModelItem: TableModelItem {
   let text: String
   let fontSize: CGFloat
   let callback: () -> Void
@@ -25,12 +25,14 @@ class PillModelItem: NSObject, TKMModelItem {
     self.callback = callback
   }
 
-  func cellNibName() -> String! {
-    "PillModelItem"
+  var cellFactory: TableModelCellFactory {
+    .fromInterfaceBuilder(nibName: "PillModelItem")
   }
 }
 
-class PillModelCell: TKMModelCell {
+class PillModelCell: TableModelCell {
+  @TypedModelItem var item: PillModelItem
+
   @IBOutlet var button: UIButton!
   @IBOutlet var leftLineHeight: NSLayoutConstraint!
   @IBOutlet var rightLineHeight: NSLayoutConstraint!
@@ -54,10 +56,7 @@ class PillModelCell: TKMModelCell {
     button.layer.shouldRasterize = true
   }
 
-  override func update(with item: TKMModelItem!) {
-    super.update(with: item)
-    let item = item as! PillModelItem
-
+  override func update() {
     let font = UIFont.systemFont(ofSize: item.fontSize)
     let title = NSAttributedString(string: item.text, attributes: [
       .font: font,
@@ -67,8 +66,11 @@ class PillModelCell: TKMModelCell {
   }
 
   @IBAction func buttonPressed(_: Any) {
-    let item = self.item as! PillModelItem
-    item.callback()
+    didSelect()
+  }
+
+  override func didSelect() {
+    $item?.callback()
   }
 
   override func addSubview(_ view: UIView) {
